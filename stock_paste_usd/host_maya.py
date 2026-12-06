@@ -1,0 +1,1807 @@
+# -*- coding: utf-8 -*-
+"""Maya アダプタ"""
+from __future__ import annotations
+
+import math
+import os
+import re
+import time
+
+import maya.cmds as cmds
+
+from . import core, usdkit
+
+NAME = "maya"
+POINT_CACHE = True      # 頂点アニメーションは pxrUsdPointBasedDeformerNode で USD から直接読む（core.prepare_import の point_cache）
+MATERIAL_TARGETS = ["auto", "standardSurface", "openPBRSurface", "aiStandardSurface"]
+USD_LENS_MM = True      # Maya USD の読み込みは、カメラのレンズの値をステージの単位に関係なく mm として読む
+ASCII_NAMES_ONLY = True  # ノード名に全角を使えない（「set1」などになる）。全角の名前のマテリアルは「__U」の形にして読む（prepare_import）
+MENU = "stockPasteUSDMenu"
+
+_STD = {
+    "base_weight": "base", "base_color": "baseColor", "metalness": "metalness",
+    "diffuse_roughness": "diffuseRoughness", "specular_weight": "specular", "specular_color": "specularColor",
+    "specular_roughness": "specularRoughness", "specular_ior": "specularIOR",
+    "transmission_weight": "transmission", "transmission_color": "transmissionColor",
+    "coat_weight": "coat", "coat_color": "coatColor", "coat_roughness": "coatRoughness",
+    "sheen_weight": "sheen", "sheen_color": "sheenColor", "sheen_roughness": "sheenRoughness",
+    "emission_weight": "emission", "emission_color": "emissionColor", "opacity": "opacity",
+}
+_OPBR = {
+    "base_weight": "baseWeight", "base_color": "baseColor", "metalness": "baseMetalness",
+    "diffuse_roughness": "baseDiffuseRoughness", "specular_weight": "specularWeight",
+    "specular_color": "specularColor", "specular_roughness": "specularRoughness", "specular_ior": "specularIOR",
+    "transmission_weight": "transmissionWeight", "transmission_color": "transmissionColor",
+    "coat_weight": "coatWeight", "coat_color": "coatColor", "coat_roughness": "coatRoughness",
+    "sheen_weight": "fuzzWeight", "sheen_color": "fuzzColor", "sheen_roughness": "fuzzRoughness",
+    "emission_weight": "emissionLuminance", "emission_color": "emissionColor", "opacity": "geometryOpacity",
+}
+_PREVIEW = {
+    "base_color": "diffuseColor", "metalness": "metallic", "specular_roughness": "roughness",
+    "specular_ior": "ior", "coat_weight": "clearcoat", "coat_roughness": "clearcoatRoughness",
+    "emission_color": "emissiveColor", "opacity": "opacity",
+}
+_LEGACY = {"base_weight": "diffuse", "base_color": "color", "emission_color": "incandescence"}
+TABLES = {
+    "standardSurface": (_STD, "standard_surface"), "aiStandardSurface": (_STD, "standard_surface"),
+    "openPBRSurface": (_OPBR, "openpbr"), "usdPreviewSurface": (_PREVIEW, "preview"),
+    "lambert": (_LEGACY, "legacy"), "blinn": (_LEGACY, "legacy"), "phong": (_LEGACY, "legacy"),
+    "phongE": (_LEGACY, "legacy"),
+    # Arnold の Flat（ライティングなし）と Toon も、ベースカラーなどを引き継ぐ
+    "aiFlat": ({"base_color": "color"}, "flat"),
+    "aiToon": ({"base_weight": "base", "base_color": "baseColor", "specular_roughness": "specularRoughness",
+                "emission_weight": "emission", "emission_color": "emissionColor"}, "standard_surface"),
+}
+OPBR_EMISSION_SCALE = 1000.0     # OpenPBR の emission_luminance(nit) と standard surface の emission の換算
+# テクスチャまでの途中にあってよいノード: {ノード種別: たどる入力}
+_PASS = {
+    "aiNormalMap": "input", "bump2d": "bumpValue", "aiBump2d": "bumpMap", "aiColorCorrect": "input",
+    "colorCorrect": "inColor", "gammaCorrect": "value", "reverse": "input", "luminance": "value",
+    "remapColor": "color", "remapHsv": "color", "aiMultiply": "input1", "multiplyDivide": "input1",
+    "aiRange": "input", "aiColorToFloat": "input", "aiFloatToRgb": "r", "colorMath": "colorA",
+    "floatMath": "floatA", "aiLayerRgba": "input1", "aiComposite": "A",
+}
+_INVERTERS = ("reverse", "aiComplement")
+# file ノードの「アルファはルミナンス」をオンにするマップ（ノーマルは入れない）
+LUMINANCE_KEYS = ("base_color", "metalness", "specular_roughness")
+
+_CH = {"outColor": "rgb", "outColorR": "r", "outColorG": "g", "outColorB": "b", "outTransparency": "a"}
+
+
+# --------------------------------------------------------------------------------------
+# 基本情報
+# --------------------------------------------------------------------------------------
+def label():
+    return "Maya %s" % cmds.about(version=True)
+
+
+def scene_name():
+    try:
+        return cmds.file(q=True, sceneName=True, shortName=True) or "untitled"
+    except Exception:
+        return "untitled"
+
+
+def texture_search_dirs():
+    """見つからないテクスチャを探す場所: プロジェクト（ワークスペース）と sourceimages、シーンのフォルダとその親"""
+    out = []
+    try:
+        ws = cmds.workspace(q=True, rootDirectory=True)
+        out += [ws, os.path.join(ws, "sourceimages")]
+    except Exception:
+        pass
+    sn = cmds.file(q=True, sceneName=True) or ""
+    if sn:
+        d = os.path.dirname(sn)
+        out += [d, os.path.dirname(d), os.path.join(os.path.dirname(d), "sourceimages")]
+    return out
+
+
+def up_and_mpu():
+    unit = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "ft": 0.3048, "yd": 0.9144,
+            "mi": 1609.344}
+    return cmds.upAxis(q=True, axis=True).upper(), unit.get(cmds.currentUnit(q=True, linear=True), 0.01)
+
+
+def working_space():
+    try:
+        if not cmds.colorManagementPrefs(q=True, cmEnabled=True):
+            return "lin_rec709"
+        cs = usdkit.norm_cs(cmds.colorManagementPrefs(q=True, renderingSpaceName=True))
+        return cs if cs in ("acescg", "lin_rec709") else "lin_rec709"
+    except Exception:
+        return "lin_rec709"
+
+
+def main_window():
+    Q = core.qt()
+    try:
+        import maya.OpenMayaUI as omui
+        try:
+            from shiboken6 import wrapInstance
+        except Exception:
+            from shiboken2 import wrapInstance
+        ptr = omui.MQtUtil.mainWindow()
+        return wrapInstance(int(ptr), Q[2].QWidget) if (ptr and Q) else None
+    except Exception:
+        return None
+
+
+def notify(text, error=False, big=False):
+    try:
+        cmds.inViewMessage(amg='<span style="color:%s;">Stock USD</span>  %s' % ("#ff6b6b" if error else "#7fe0c4", text),
+                           pos="topCenter", fade=True, fadeStayTime=2500 if big else 1500, dragKill=True)
+    except Exception:
+        pass
+
+
+def _ensure_usd():
+    if not cmds.pluginInfo("mayaUsdPlugin", q=True, loaded=True):
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+
+
+def _call_usd(cmd, kw):
+    """
+    Maya USD プラグインはバージョンによって使えるオプションが違う。
+    「知らないオプション」と言われたら、それを外してやり直す（古い Maya でも動くように）。
+    """
+    kw = dict(kw)
+    for _ in range(len(kw)):
+        try:
+            return cmd(**kw)
+        except TypeError as e:
+            # エラー文は Maya の表示言語で変わる（英語 "Invalid flag 'x'" / 日本語「無効なフラグ 'x'」）ので、
+            # 文言ではなく引用符の中のオプション名で判断する
+            bad = [n for n in re.findall(r"'(\w+)'", str(e)) if n in kw and n != "file"]
+            if not bad:
+                raise
+            core.log("この Maya では使えないオプションを外しました: %s" % bad[0])
+            kw.pop(bad[0])
+    return cmd(**kw)
+
+
+def _roots():
+    nodes = []
+    for n in cmds.ls(sl=True, long=True, objectsOnly=True) or []:
+        if cmds.objectType(n, isAType="shape"):
+            p = cmds.listRelatives(n, parent=True, fullPath=True)
+            n = p[0] if p else None
+        if n and cmds.objectType(n, isAType="transform") and n not in nodes:
+            nodes.append(n)
+    # 選んだものの中で、ほかの選んだものの子孫になっているものは外す（親をたどって集合で調べる。大きな背景でも速い）
+    sel = set(nodes)
+    out = []
+    for n in nodes:
+        parts = n.split("|")
+        if not any("|".join(parts[:i]) in sel for i in range(2, len(parts))):
+            out.append(n)
+    return out
+
+
+def selection_names():
+    return [r.split("|")[-1] for r in _roots()]
+
+
+# --------------------------------------------------------------------------------------
+# マテリアルの読み取り（Maya → 共通マテリアル）
+# --------------------------------------------------------------------------------------
+def _file_tex(node, attr):
+    path = None
+    for a in ("computedFileTextureNamePattern", "fileTextureName"):
+        try:
+            path = cmds.getAttr(node + "." + a)
+        except Exception:
+            path = None
+        if path:
+            break
+    if not path:
+        return None
+    T = {"file": path.replace("\\", "/")}
+    try:
+        if cmds.getAttr(node + ".invert"):
+            T["invert"] = True
+    except Exception:
+        pass
+    try:
+        cs = usdkit.norm_cs(cmds.getAttr(node + ".colorSpace"))
+        if cs:
+            T["cs"] = cs
+    except Exception:
+        pass
+    if attr == "outAlpha":
+        T["ch"] = "lum" if cmds.getAttr(node + ".alphaIsLuminance") else "a"
+    else:
+        T["ch"] = _CH.get(attr, "rgb")
+    p2d = cmds.listConnections(node + ".uvCoord", s=True, d=False, type="place2dTexture") or []
+    if p2d:
+        rep = cmds.getAttr(p2d[0] + ".repeatUV")[0]
+        off = cmds.getAttr(p2d[0] + ".offset")[0]
+        rot = cmds.getAttr(p2d[0] + ".rotateUV")
+        if tuple(rep) != (1.0, 1.0):
+            T["scale"] = [rep[0], rep[1]]
+        if tuple(off) != (0.0, 0.0):
+            T["offset"] = [off[0], off[1]]
+        if rot:
+            T["rot"] = rot
+    return T
+
+
+def _trace(plug, depth=0):
+    """plug の上流をたどって file テクスチャを探す"""
+    src = cmds.listConnections(plug, s=True, d=False, plugs=True) or []
+    if not src or depth > 8:
+        return None
+    node, _, attr = src[0].partition(".")
+    nt = cmds.nodeType(node)
+    if nt == "file":
+        return _file_tex(node, attr)
+    if nt == "aiImage":
+        f = cmds.getAttr(node + ".filename")
+        return {"file": f.replace("\\", "/"), "cs": usdkit.norm_cs(cmds.getAttr(node + ".colorSpace")), "ch": "rgb"} if f else None
+    nxt = _PASS.get(nt)
+    if nxt and cmds.attributeQuery(nxt, node=node, exists=True):
+        T = _trace(node + "." + nxt, depth + 1)
+        if T:
+            if nt in _INVERTERS:
+                T["invert"] = not T.get("invert")
+            return T
+    for f in cmds.listConnections(node, s=True, d=False, type="file") or []:
+        return _file_tex(f, "outColor")
+    return None
+
+
+def _extract_normal(shader, attr, cm):
+    src = cmds.listConnections(shader + "." + attr, s=True, d=False) or []
+    if not src:
+        return
+    node = src[0]
+    nt = cmds.nodeType(node)
+    if nt == "aiNormalMap":
+        T = _trace(node + ".input")
+        if T:
+            cm["normal"] = {"tex": T, "strength": cmds.getAttr(node + ".strength"),
+                            "flip_y": bool(cmds.getAttr(node + ".invertY"))}
+    elif nt == "bump2d":
+        T = _trace(node + ".bumpValue")
+        if T:
+            if cmds.getAttr(node + ".bumpInterp") == 0:
+                cm["bump"] = {"tex": T, "depth": cmds.getAttr(node + ".bumpDepth")}
+            else:
+                cm["normal"] = {"tex": T, "strength": 1.0, "flip_y": False}
+    elif nt == "aiBump2d":
+        T = _trace(node + ".bumpMap")
+        if T:
+            cm["bump"] = {"tex": T, "depth": cmds.getAttr(node + ".bumpHeight")}
+    else:
+        T = _trace(shader + "." + attr)
+        if T:
+            cm["normal"] = {"tex": T, "strength": 1.0, "flip_y": False}
+    for k in ("normal", "bump"):
+        if k in cm:
+            cm[k]["tex"]["ch"] = "rgb" if k == "normal" else "r"
+            cm[k]["tex"]["cs"] = "raw"
+
+
+def extract_material(shader, sg=None):
+    cm = _extract_standard(shader, sg)
+    try:
+        nat = _dump_network(shader, sg)
+        if cm is None:
+            # 対応表に無いシェーダー（V-Ray・Redshift など）: 他のツールには色だけ、Maya に戻せば元どおり
+            cm = {"name": shader.split(":")[-1], "model": "unknown", "source_type": cmds.nodeType(shader)}
+            for a in ("color", "diffuseColor", "baseColor", "Color"):
+                if cmds.attributeQuery(a, node=shader, exists=True):
+                    try:
+                        v = cmds.getAttr(shader + "." + a)[0]
+                        cm["base_color"] = {"value": [float(x) for x in v][:3]}
+                        T = _trace(shader + "." + a)
+                        if T:
+                            cm["base_color"]["tex"] = T
+                        break
+                    except Exception:
+                        pass
+        cm["native"] = nat
+    except Exception as e:
+        core.log("Maya のシェーディングネットワークを保存できません %s: %s" % (shader, e))
+    return cm
+
+
+def _extract_standard(shader, sg=None):
+    nt = cmds.nodeType(shader)
+    entry = TABLES.get(nt)
+    if entry is None:
+        return None
+    table, model = entry
+    cm = {"name": shader.split(":")[-1], "model": model, "source_type": nt}
+    for key, attr in table.items():
+        if not cmds.attributeQuery(attr, node=shader, exists=True):
+            continue
+        plug = shader + "." + attr
+        try:
+            v = cmds.getAttr(plug)
+        except Exception:
+            continue
+        if isinstance(v, (list, tuple)) and v and isinstance(v[0], (list, tuple)):
+            v = v[0]
+        is_color = usdkit.KIND[key] == "c"
+        if is_color:
+            value = [float(x) for x in v][:3] if isinstance(v, (list, tuple)) else [float(v)] * 3
+        else:
+            value = float(v[0]) if isinstance(v, (list, tuple)) else float(v)
+            if key == "emission_weight" and nt == "openPBRSurface":
+                value /= OPBR_EMISSION_SCALE
+        P = {"value": value}
+        T = _trace(plug)
+        if not T and isinstance(v, (list, tuple)) and len(v) == 3:
+            # 色の属性に R/G/B を別々につないだもの（白黒テクスチャで不透明度など）は R の接続から読む
+            for c in ("R", "X"):
+                if cmds.attributeQuery(attr + c, node=shader, exists=True):
+                    T = _trace(plug + c)
+                    if T:
+                        break
+        if T:
+            if not is_color and T.get("ch") == "rgb":
+                T["ch"] = "r"
+            P["tex"] = T
+        cm[key] = P
+    if model == "legacy":
+        cm["specular_weight"] = {"value": 0.0 if nt == "lambert" else 1.0}
+        cm["specular_roughness"] = {"value": 0.5}
+        try:
+            tr = cmds.getAttr(shader + ".transparency")[0]
+            cm["opacity"] = {"value": 1.0 - float(tr[0])}
+        except Exception:
+            pass
+    if model in ("legacy", "preview"):
+        e = (cm.get("emission_color") or {})
+        if e.get("tex") or any(c > 0 for c in (e.get("value") or [0])):
+            cm["emission_weight"] = {"value": 1.0}
+    nattr = "normal" if nt == "usdPreviewSurface" else "normalCamera"
+    if cmds.attributeQuery(nattr, node=shader, exists=True):
+        _extract_normal(shader, nattr, cm)
+    if sg:
+        d = cmds.listConnections(sg + ".displacementShader", s=True, d=False) or []
+        if d and cmds.attributeQuery("displacement", node=d[0], exists=True):
+            T = _trace(d[0] + ".displacement")
+            if T:
+                T["ch"], T["cs"] = "r", "raw"
+                sc = cmds.getAttr(d[0] + ".scale") if cmds.attributeQuery("scale", node=d[0], exists=True) else 1.0
+                cm["displacement"] = {"tex": T, "scale": sc}
+    return cm
+
+
+# --------------------------------------------------------------------------------------
+# Maya 専用データ（シェーディングネットワークそのもの）。Maya に戻したときに元のノード・値・接続を完全に復元する
+# --------------------------------------------------------------------------------------
+_NATIVE_SKIP_TYPES = {"shadingEngine", "materialInfo", "colorManagementGlobals", "time", "nodeGraphEditorInfo",
+                      "defaultShaderList", "defaultTextureList", "defaultRenderUtilityList", "renderPartition",
+                      "lightLinker", "objectSet", "hyperShadePrimaryNodeEditorSavedTabsInfo", "hyperLayout",
+                      "hyperView", "renderGlobals", "aiOptions"}
+_NATIVE_SKIP_ATTRS = {"caching", "frozen", "isHistoricallyInteresting", "nodeState", "binMembership", "message",
+                      "fileTextureNamePattern", "computedFileTextureNamePattern", "outSize", "outSizeX", "outSizeY",
+                      "fileHasAlpha", "infoBits", "objectType", "primitive", "explicitUvTiles", "explicitUvTileName",
+                      "colorSpace"}
+# レンダー時に内部で計算される入力（接続されていなくても値が揺れる）
+_NATIVE_SKIP_PREFIX = ("vertexCamera", "vertexUv", "uvCoord", "uCoord", "vCoord", "uvFilterSize", "pointCamera",
+                       "refPointCamera", "pointObj", "pointWorld", "rayDirection", "rayOrigin", "rayDepth", "matrixEyeToWorld",
+                       "matrixWorldToEye", "objectId", "lightDataArray", "triangleNormalCamera", "tangentU", "tangentV")
+_NATIVE_TYPES = ("bool", "long", "short", "byte", "enum", "char", "float", "double", "doubleLinear", "doubleAngle",
+                 "time", "string", "float2", "float3", "double2", "double3", "long2", "long3", "short2", "short3")
+_FILE_ATTRS = {"file": "fileTextureName", "aiImage": "filename", "psdFileTex": "fileTextureName",
+               "imagePlane": "imageName"}
+
+
+_ATTR_TYPE_CACHE = {}
+_ATTR_DEFAULT_CACHE = {}
+
+
+def _dump_network(shader, sg=None):
+    """shader（と SG の displacement）から上流のノードを、値と接続ごと JSON にする"""
+    roots = [shader]
+    disp = None
+    if sg:
+        d = cmds.listConnections(sg + ".displacementShader", s=True, d=False) or []
+        if d:
+            disp = d[0]
+            roots.append(disp)
+    nodes = []
+    for r in roots:
+        for n in cmds.listHistory(r, pruneDagObjects=True) or []:
+            if n not in nodes and cmds.nodeType(n) not in _NATIVE_SKIP_TYPES and not cmds.ls(n, dag=True):
+                nodes.append(n)
+    keep = set(nodes)
+    out_nodes, files, conns = [], [], []
+    for n in nodes:
+        nt = cmds.nodeType(n)
+        tcache = _ATTR_TYPE_CACHE.setdefault(nt, {})       # 属性の型と既定値はノードの種類ごとに同じ（何度も聞かない）
+        dcache = _ATTR_DEFAULT_CACHE.setdefault(nt, {})
+        user = set(cmds.listAttr(n, userDefined=True) or [])  # 追加属性はノードごとに違うことがあるので覚えない
+        attrs = {}
+        dst_connected = set(p.split(".", 1)[1] for p in (cmds.listConnections(n, s=True, d=False, c=True, p=True) or [])[0::2])
+        for a in cmds.listAttr(n, write=True, hasData=True, multi=True) or []:
+            if (a in _NATIVE_SKIP_ATTRS or a.split(".")[0] in _NATIVE_SKIP_ATTRS or a in dst_connected
+                    or a.startswith(_NATIVE_SKIP_PREFIX)):
+                continue
+            plug = n + "." + a
+            key = re.sub(r"\[\d+\]", "[]", a)
+            t = tcache.get(key, False) if a.split(".")[0] not in user else False
+            if t is False or "[" in a:
+                try:
+                    t = cmds.getAttr(plug, type=True)
+                except Exception:
+                    t = None
+                if "[" not in a and a.split(".")[0] not in user:
+                    tcache[key] = t
+            if t not in _NATIVE_TYPES:
+                continue
+            try:
+                v = cmds.getAttr(plug)
+            except Exception:
+                continue
+            if isinstance(v, list) and v and isinstance(v[0], tuple):
+                v = list(v[0])
+            if "[" not in a and t != "string":
+                try:
+                    if a in dcache and a.split(".")[0] not in user:
+                        dv = dcache[a]
+                    else:
+                        try:
+                            dv = cmds.attributeQuery(a, node=n, listDefault=True)
+                        except Exception:
+                            dv = None
+                        dcache[a] = dv
+                    if dv is not None and len(dv) == (len(v) if isinstance(v, list) else 1):
+                        vv = v if isinstance(v, list) else [v]
+                        if all(abs(float(x) - float(y)) < 1e-9 for x, y in zip(vv, dv)):
+                            continue
+                except Exception:
+                    pass
+            attrs[a] = [t, v]
+        fa = _FILE_ATTRS.get(nt)
+        if fa and cmds.attributeQuery(fa, node=n, exists=True):
+            p = cmds.getAttr(n + "." + fa) or ""
+            if p:
+                attrs.pop(fa, None)
+                if cmds.attributeQuery("uvTilingMode", node=n, exists=True) and cmds.getAttr(n + ".uvTilingMode") == 3:
+                    p = re.sub(r"(?<=[._])1\d{3}(?=\.\w+$)", "<UDIM>", p)
+                files.append({"node": n, "attr": fa, "path": p.replace("\\", "/")})
+        if cmds.attributeQuery("colorSpace", node=n, exists=True):
+            try:
+                attrs["colorSpace"] = ["string", cmds.getAttr(n + ".colorSpace")]
+            except Exception:
+                pass
+        out_nodes.append({"n": n.split(":")[-1], "t": nt, "a": attrs})
+        c = cmds.listConnections(n, s=True, d=False, c=True, p=True) or []
+        for dst, src in zip(c[0::2], c[1::2]):
+            if src.split(".")[0] in keep:
+                conns.append([src.split(":")[-1] if ":" in src.split(".")[0] else src,
+                              dst.split(":")[-1] if ":" in dst.split(".")[0] else dst])
+    strip = lambda s: s.split(":")[-1]
+    conns = [[strip(a.split(".", 1)[0]) + "." + a.split(".", 1)[1], strip(b.split(".", 1)[0]) + "." + b.split(".", 1)[1]]
+             for a, b in conns]
+    for f in files:
+        f["node"] = strip(f["node"])
+    return {"app": "maya", "ver": 1, "root": strip(shader), "disp": strip(disp) if disp else None,
+            "nodes": out_nodes, "conns": conns, "files": files}
+
+
+_NODE_TYPES = {"t": 0.0, "set": frozenset()}
+
+
+def _node_types():
+    """使えるノードの種類（プラグインの読み込みで変わるので、数秒だけ覚えておく。マテリアルごとに聞くと遅い）"""
+    now = time.time()
+    if now - _NODE_TYPES["t"] > 5.0:
+        _NODE_TYPES["set"] = frozenset(cmds.allNodeTypes() or [])
+        _NODE_TYPES["t"] = now
+    return _NODE_TYPES["set"]
+
+
+def _rebuild_network(nat):
+    """_dump_network の内容から、同じノード・値・接続を作り直す。戻り値: (surface シェーダー, displacement) / 作れなければ None"""
+    known = _node_types()
+    if any(n["t"] not in known for n in nat.get("nodes", [])):
+        return None              # 必要なプラグイン（Arnold・V-Ray など）が読み込まれていない
+    made = {}
+    for n in nat["nodes"]:
+        cls = cmds.getClassification(n["t"]) or [""]
+        cl = ":".join(cls)
+        if "shader/surface" in cl or "shader/displacement" in cl or "shader/volume" in cl:
+            kw = {"asShader": True}
+        elif "texture" in cl:
+            kw = {"asTexture": True}
+        elif "light" in cl:
+            kw = {"asLight": True}
+        else:
+            kw = {"asUtility": True}
+        if n["t"] == "file":
+            kw["isColorManaged"] = True
+        made[n["n"]] = cmds.shadingNode(n["t"], name=n["n"], skipSelect=True, **kw)
+    # 画像のパスを先に入れる（パスを入れたときに Maya が自動で変える値（色空間・アルファの扱いなど）を、あとで元の値に戻すため）
+    for f in nat.get("files", []):
+        node = made.get(f["node"])
+        if not node:
+            continue
+        p = f.get("resolved") or f["path"]
+        if "<UDIM>" in p:
+            p = usdkit.first_tile(p)
+        try:
+            cmds.setAttr(node + "." + f["attr"], p, type="string")
+        except Exception:
+            pass
+    for n in nat["nodes"]:
+        node = made[n["n"]]
+        items = sorted(n["a"].items(), key=lambda kv: kv[0] == "colorSpace")     # 色空間は最後に
+        for a, (t, v) in items:
+            plug = node + "." + a
+            try:
+                if t == "string":
+                    cmds.setAttr(plug, v or "", type="string")
+                elif isinstance(v, list):
+                    if t in ("float2", "float3", "double2", "double3", "long2", "long3", "short2", "short3"):
+                        cmds.setAttr(plug, *v, type=t)
+                    else:
+                        cmds.setAttr(plug, *v)
+                else:
+                    cmds.setAttr(plug, v)
+            except Exception:
+                pass
+    for src, dst in nat.get("conns", []):
+        s_node, s_attr = src.split(".", 1)
+        d_node, d_attr = dst.split(".", 1)
+        if s_node in made and d_node in made:
+            try:
+                cmds.connectAttr(made[s_node] + "." + s_attr, made[d_node] + "." + d_attr, force=True)
+            except Exception:
+                pass
+    return made.get(nat["root"]), made.get(nat.get("disp"))
+
+
+# --------------------------------------------------------------------------------------
+# 書き出し
+# --------------------------------------------------------------------------------------
+def _skin_roots(roots):
+    """選択の中にスキンがあれば、そのジョイントの一番上の親（選択に入っていなければ）を返す"""
+    meshes = cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="mesh", noIntermediate=True) or []
+    meshes += [r for r in roots if cmds.objectType(r, isAType="mesh")]
+    skins = set()
+    for m in meshes:
+        skins.update(cmds.ls(cmds.listHistory(m, pruneDagObjects=True) or [], type="skinCluster") or [])
+    tops = []
+    for sc in skins:
+        for j in cmds.skinCluster(sc, q=True, influence=True) or []:
+            top = cmds.ls(j, long=True)[0].split("|")
+            top = "|".join(top[:2])
+            if top not in tops:
+                tops.append(top)
+    return bool(skins), [t for t in tops if not any(t == r or t.startswith(r + "|") for r in roots)]
+
+
+_DRIVERS = ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT", "constraint", "pairBlend", "expression",
+            "motionPath", "ikEffector", "character", "clipLibrary")
+
+
+def _is_animated(roots, extra=()):
+    """選択（とスキンのジョイント・ブレンドシェイプ）が動くか。キー・コンストレイント・エクスプレッションなどを見る。
+    （keyframe の問い合わせは大きなシーンで 10 秒近くかかるので、つながりだけを 1 回で調べる）
+    extra: ほかに調べるノード（カメラのシェイプ: 焦点距離のアニメーションなど）"""
+    curves = ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")
+    nodes = list(roots) + list(extra) + (cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="transform") or [])
+    shapes = cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="mesh", noIntermediate=True) or []
+    if shapes:
+        hist = cmds.listHistory(shapes, pruneDagObjects=True) or []
+        nodes += cmds.ls(hist, type="blendShape") or []
+        for sc in cmds.ls(hist, type="skinCluster") or []:
+            nodes += cmds.skinCluster(sc, q=True, influence=True) or []
+    if not nodes:
+        return False
+    src = cmds.listConnections(list(set(nodes)), s=True, d=False, skipConversionNodes=True) or []
+    if not src:
+        return False
+    if cmds.ls(src, type=curves):
+        return True
+    drivers = cmds.ls(src, type=("constraint", "pairBlend", "expression", "motionPath"))
+    if drivers and cmds.ls(cmds.listHistory(drivers) or [], type=curves + ("expression",)):
+        return True
+    return False
+
+
+def set_time_range(start, end, tcps):
+    """ストックの時間（USD のタイムコード）をシーンの再生範囲に入れる"""
+    fps = mel_fps()
+    s, e = start * fps / tcps, end * fps / tcps
+    if _BEFORE_CURVES[0]:
+        # ほかにアニメーションがあるシーン: 範囲を広げるだけ
+        lo, hi = cmds.playbackOptions(q=True, min=True), cmds.playbackOptions(q=True, max=True)
+        s, e = min(lo, s), max(hi, e)
+    cmds.playbackOptions(min=s, max=e, animationStartTime=min(cmds.playbackOptions(q=True, ast=True), s),
+                         animationEndTime=max(cmds.playbackOptions(q=True, aet=True), e))
+
+
+_BEFORE_CURVES = [0]
+
+
+def mel_fps():
+    u = cmds.currentUnit(q=True, time=True)
+    table = {"game": 15, "film": 24, "pal": 25, "ntsc": 30, "show": 48, "palf": 50, "ntscf": 60}
+    if u in table:
+        return float(table[u])
+    m = re.match(r"([\d.]+)fps", u)
+    return float(m.group(1)) if m else 24.0
+
+
+# --------------------------------------------------------------------------------------
+# 3D トラッキング（カメラ・ロケーター）
+# --------------------------------------------------------------------------------------
+_UNIT_CM = {"mm": 0.1, "cm": 1.0, "m": 100.0, "km": 100000.0, "in": 2.54, "ft": 30.48, "yd": 91.44, "mi": 160934.4}
+_FILM_FIT = {0: "fill", 1: "horizontal", 2: "vertical", 3: "overscan"}
+_ROT_ORDER = ("XYZ", "YZX", "ZXY", "XZY", "YXZ", "ZYX")      # Maya の rotateOrder の番号順
+_CAM_ATTRS = ("focalLength", "horizontalAperture", "verticalAperture", "horizontalApertureOffset",
+              "verticalApertureOffset", "clippingRange", "clippingPlanes", "focusDistance", "fStop", "projection",
+              "shutter:open", "shutter:close", "stereoRole", "exposure")
+# Nuke 側で再現しない Maya のカメラの設定（既定値と違えばログに出す）
+_CAM_UNSUPPORTED = {"filmTranslateH": 0.0, "filmTranslateV": 0.0, "preScale": 1.0, "postScale": 1.0,
+                    "filmRollValue": 0.0, "cameraScale": 1.0, "filmFitOffset": 0.0, "orthographic": False}
+
+
+def _camera_shape(node):
+    s = cmds.listRelatives(node, shapes=True, fullPath=True, type="camera", noIntermediate=True) or []
+    return s[0] if s else None
+
+
+def _ancestors(nodes):
+    out = []
+    for n in nodes:
+        parts = n.split("|")
+        for i in range(2, len(parts)):
+            a = "|".join(parts[:i])
+            if a not in out:
+                out.append(a)
+    return out
+
+
+def _locators_in(roots):
+    """書き出すものの中のロケーター（spaceLocator）。ジョイントの下のもの（リグの補助）は除く"""
+    if not roots:
+        return []
+    shapes = cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="locator") or []
+    out = []
+    for s in shapes:
+        try:
+            if cmds.nodeType(s) != "locator" or cmds.getAttr(s + ".intermediateObject"):
+                continue
+        except Exception:
+            continue
+        p = (cmds.listRelatives(s, parent=True, fullPath=True) or [None])[0]
+        if not p or p in out:
+            continue
+        if any(cmds.nodeType(a) == "joint" for a in _ancestors([p])):
+            continue
+        out.append(p)
+    return out
+
+
+def _usd_name(n):
+    return re.sub(r"[^0-9A-Za-z_]", "_", n)
+
+
+def _usd_prims_for(stage, nodes):
+    """Maya のノード（ロングネーム）→ 書き出した USD のプリムのパス。名前と親の並びが一番よく合うものを選ぶ"""
+    by_name = {}
+    for p in stage.TraverseAll():
+        by_name.setdefault(p.GetName(), []).append(p)
+    out = {}
+    for n in nodes:
+        parts = [_usd_name(x) for x in n.split("|") if x]
+        best, score = None, -1
+        for p in by_name.get(parts[-1], []):
+            names = str(p.GetPath()).strip("/").split("/")
+            s = 0
+            for a, b in zip(reversed(names), reversed(parts)):
+                if a != b:
+                    break
+                s += 1
+            if s > score:
+                best, score = p, s
+        if best is not None:
+            out[n] = best.GetPath()
+    return out
+
+
+def _sample_world(node, t, cm_to_stage):
+    m = cmds.getAttr(node + ".worldMatrix[0]", time=t) if t is not None else cmds.getAttr(node + ".worldMatrix[0]")
+    M = [[float(m[i * 4 + j]) for j in range(4)] for i in range(4)]
+    for j in range(3):
+        M[3][j] *= cm_to_stage            # worldMatrix は内部単位（cm）
+    return M
+
+
+def _write_track(path, cams, locs, frames):
+    """
+    書き出した USD のカメラ・ロケーターを、Maya の値で書き直す。
+      * 移動・回転（・スケール）: ワールド行列から、毎フレーム（動かないものは 1 個）。回転の順番は Maya と同じ
+        （Maya USD は m のシーンで、アニメーションする移動を cm のまま書くため、自前で書く）
+      * カメラ: 焦点距離・アパーチャ・オフセット（USD の仕様どおり「シーン単位の 1/10」）・クリップ範囲（シーン単位）、
+        フィルムフィット・解像度・ピクセル比（stockPaste:* 。Nuke でのフィットの再現用）
+      * ロケーター: stockPaste:locator = true
+      * 選んでいないカメラ（選んだグループの中のもの）は Xform にする
+    """
+    from pxr import Gf, Sdf, Usd, UsdGeom
+    from . import track
+
+    stage = Usd.Stage.Open(path)
+    layer = stage.GetRootLayer()
+    mpu = UsdGeom.GetStageMetersPerUnit(stage) or 0.01
+    cm_to_stage = 0.01 / mpu
+    ui_to_stage = _UNIT_CM.get(cmds.currentUnit(q=True, linear=True), 1.0) * cm_to_stage
+    lens = 1.0 / (mpu * 100.0)                     # mm → シーン単位の 1/10
+    times = None
+    if frames:
+        times = [float(f) for f in range(int(math.floor(frames[0])), int(math.ceil(frames[1])) + 1)]
+    paths = _usd_prims_for(stage, list(cams) + list(locs))
+    keep = set(paths.get(c) for c in cams)
+    for p in list(stage.TraverseAll()):
+        if p.IsA(UsdGeom.Camera) and p.GetPath() not in keep:
+            p.SetTypeName("Xform")
+            for a in _CAM_ATTRS:
+                if p.HasAttribute(a):
+                    p.RemoveProperty(a)
+    def old_world(prim, t):
+        m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default() if t is None else Usd.TimeCode(t))
+        return [[float(v) for v in r] for r in m]
+
+    for node in list(cams) + list(locs):
+        pp = paths.get(node)
+        prim = stage.GetPrimAtPath(pp) if pp else None
+        if not prim:
+            core.log("USD の中に見つかりません（カメラ / ロケーター）: %s" % node)
+            continue
+        shp = _camera_shape(node) if node in cams else None
+        anim = bool(times) and _is_animated([node], ([shp] if shp else []) + _ancestors([node]))
+        ts = times if anim else [None]
+        order = _ROT_ORDER[cmds.getAttr(node + ".rotateOrder")]
+        # 子がいれば、今の（Maya USD の）ワールドを覚えておき、あとで子の見た目の位置が変わらないように補正する
+        kids = [c for c in prim.GetChildren() if c.IsA(UsdGeom.Xformable)]
+        olds = {t: old_world(prim, t) for t in ts} if kids else {}
+        vals, prev = [], None
+        for t in ts:
+            M = _sample_world(node, t, cm_to_stage)
+            tr, r, s = track.decompose(M, order, prev)
+            prev = r
+            vals.append((t, tr, r, s, M))
+        xf = UsdGeom.Xformable(prim)
+        for prop in list(prim.GetPropertyNames()):
+            if prop.startswith("xformOp:"):
+                prim.RemoveProperty(prop)
+        xf.ClearXformOpOrder()
+        t_op = xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble)
+        r_op = getattr(xf, "AddRotate%sOp" % order)(UsdGeom.XformOp.PrecisionDouble)
+        s_op = None
+        if any(abs(v - 1.0) > 1e-9 for _, _, _, s, _ in vals for v in s):
+            s_op = xf.AddScaleOp(UsdGeom.XformOp.PrecisionDouble)
+        if not prim.GetParent().IsPseudoRoot():
+            xf.SetResetXformStack(True)           # 値はワールド（親の動きも含む）
+        for t, tr, r, s, _ in vals:
+            T = Usd.TimeCode.Default() if t is None else Usd.TimeCode(t)
+            t_op.Set(Gf.Vec3d(*tr), T)
+            r_op.Set(Gf.Vec3d(*r), T)
+            if s_op:
+                s_op.Set(Gf.Vec3d(*s), T)
+        fixes = [(t, track.mul(olds[t], track.inverse(M))) for t, _, _, _, M in vals] if kids else []
+        # 補正が要るのは、Maya USD の値と本当のワールドがずれるとき（m のシーンの動く親など）。
+        # 単精度の丸め（1e-8 程度）は無視する
+        tol = lambda i, M: 1e-6 * (1.0 + (abs(M[3][0]) + abs(M[3][1]) + abs(M[3][2]) if i == 3 else 0.0))
+        if any(abs(D[i][j] - (1.0 if i == j else 0.0)) > tol(i, M) for (_, D), (_, _, _, _, M) in zip(fixes, vals)
+               for i in range(4) for j in range(4)):
+            for kid in kids:
+                kx = UsdGeom.Xformable(kid)
+                if kx.GetResetXformStack():
+                    continue
+                ops_ = kx.GetOrderedXformOps()
+                op = kx.AddTransformOp(UsdGeom.XformOp.PrecisionDouble, "stockPasteParentFix")
+                kx.SetXformOpOrder([op] + list(ops_), False)
+                for t, D in fixes:
+                    op.Set(Gf.Matrix4d(D), Usd.TimeCode.Default() if t is None else Usd.TimeCode(t))
+        if shp:
+            if prim.GetTypeName() != "Camera":
+                prim.SetTypeName("Camera")
+            cam = UsdGeom.Camera(prim)
+            A = {"f": cam.CreateFocalLengthAttr(), "ha": cam.CreateHorizontalApertureAttr(),
+                 "va": cam.CreateVerticalApertureAttr(), "ho": cam.CreateHorizontalApertureOffsetAttr(),
+                 "vo": cam.CreateVerticalApertureOffsetAttr(), "cr": cam.CreateClippingRangeAttr()}
+            for a in A.values():
+                a.Clear()
+            cam.CreateProjectionAttr().Set(UsdGeom.Tokens.perspective)
+            for t in ts:
+                g = (lambda a: cmds.getAttr(shp + "." + a, time=t)) if t is not None else \
+                    (lambda a: cmds.getAttr(shp + "." + a))
+                T = Usd.TimeCode.Default() if t is None else Usd.TimeCode(t)
+                sq = float(g("lensSqueezeRatio") or 1.0)
+                A["f"].Set(float(g("focalLength")) * lens, T)
+                A["ha"].Set(float(g("horizontalFilmAperture")) * 25.4 * sq * lens, T)
+                A["va"].Set(float(g("verticalFilmAperture")) * 25.4 * lens, T)
+                A["ho"].Set(float(g("horizontalFilmOffset")) * 25.4 * lens, T)
+                A["vo"].Set(float(g("verticalFilmOffset")) * 25.4 * lens, T)
+                A["cr"].Set(Gf.Vec2f(float(g("nearClipPlane")) * ui_to_stage, float(g("farClipPlane")) * ui_to_stage), T)
+            T_ = Sdf.ValueTypeNames
+            prim.CreateAttribute(track.FIT_ATTR, T_.Token, custom=True).Set(
+                _FILM_FIT.get(cmds.getAttr(shp + ".filmFit"), "fill"))
+            try:
+                w, h = cmds.getAttr("defaultResolution.width"), cmds.getAttr("defaultResolution.height")
+                prim.CreateAttribute(track.RES_ATTR, T_.Int2, custom=True).Set(Gf.Vec2i(int(w), int(h)))
+                prim.CreateAttribute(track.PA_ATTR, T_.Float, custom=True).Set(
+                    float(cmds.getAttr("defaultResolution.pixelAspect") or 1.0))
+            except Exception:
+                pass
+            odd = []
+            for a, dv in _CAM_UNSUPPORTED.items():
+                try:
+                    v = cmds.getAttr(shp + "." + a)
+                    if abs(float(v) - float(dv)) > 1e-6:
+                        odd.append("%s=%s" % (a, v))
+                except Exception:
+                    pass
+            if abs(float(cmds.getAttr(shp + ".lensSqueezeRatio") or 1.0) - 1.0) > 1e-6:
+                odd.append("lensSqueezeRatio（横のアパーチャに掛けて書き出し）")
+            if odd:
+                core.log("カメラ %s: Nuke では再現しない設定があります: %s" % (node, ", ".join(odd)))
+        else:
+            prim.CreateAttribute(track.LOCATOR_ATTR, Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+    if times and not (layer.HasStartTimeCode() and layer.HasEndTimeCode()):
+        layer.startTimeCode, layer.endTimeCode = times[0], times[-1]
+        layer.timeCodesPerSecond = layer.framesPerSecond = mel_fps()
+    layer.Save()
+
+
+def _fix_root_translate(path, roots, frames):
+    """
+    Maya USD（Maya 2026）は、シーンが cm 以外（m など）のとき、書き出すルートに単位変換の scale（0.01 など）を付けるが、
+    ルートの translate のうち、アニメーションしているチャンネルだけを cm のまま書く（静止しているチャンネル・子は正しい）。
+    そのため m のシーンで 5 m 動くものが 500 m 動く。ルートの translate のサンプルを、Maya のワールド行列に合うように直す
+    （translate は一番外側の op なので、ワールドの位置の差をそのまま足せばよい）
+    """
+    from pxr import Gf, Sdf, Tf, Usd, UsdGeom
+    layer = Sdf.Layer.FindOrOpen(path)
+    stage = Usd.Stage.Open(layer)
+    mpu = UsdGeom.GetStageMetersPerUnit(stage) or 0.01
+    if abs(mpu - 0.01) < 1e-9:
+        return 0
+    k = 0.01 / mpu                       # Maya の内部の cm → ステージの単位
+    tops = []
+    for p in stage.GetPseudoRoot().GetChildren():
+        tops.append(p)
+        if not p.GetAttribute("xformOpOrder").HasAuthoredValue():
+            tops += list(p.GetChildren())  # まとめる親（rootPrim）の下
+    by_name = {}
+    for p in tops:
+        by_name.setdefault(p.GetName(), p)
+    n = 0
+    for r in roots:
+        short = r.split("|")[-1]
+        prim = None
+        for cand in (short, short.split(":")[-1], short.replace(":", "_")):
+            prim = by_name.get(Tf.MakeValidIdentifier(cand))
+            if prim:
+                break
+        if prim is None or not prim.IsA(UsdGeom.Xformable):
+            continue
+        xf = UsdGeom.Xformable(prim)
+        ops = xf.GetOrderedXformOps()
+        if not ops or ops[0].GetOpName() != "xformOp:translate" or ops[0].GetAttr().GetNumTimeSamples() < 2:
+            continue
+        top = ops[0]
+        changed = False
+        for t in top.GetAttr().GetTimeSamples():
+            m = cmds.getAttr(r + ".worldMatrix[0]", time=t)
+            W = Gf.Vec3d(m[12] * k, m[13] * k, m[14] * k)
+            U = xf.ComputeLocalToWorldTransform(Usd.TimeCode(t)).ExtractTranslation()
+            d = W - U
+            if d.GetLength() > 1e-6 * max(1.0, W.GetLength()):
+                top.Set(Gf.Vec3d(top.Get(t)) + d, Usd.TimeCode(t))
+                changed = True
+        if changed:
+            n += 1
+    if n:
+        layer.Save()
+    return n
+
+
+def export_usd(path, o):
+    _ensure_usd()
+    roots = _roots()
+    wrap = None
+    if o.get("rig"):
+        skinned, extra = _skin_roots(roots)
+        if skinned:
+            roots = roots + extra              # メッシュだけ選んでもスケルトンを一緒に書き出す
+            if len(roots) > 1 or any(cmds.listRelatives(r, shapes=True, type="mesh") for r in roots):
+                # USD はスキンメッシュとスケルトンを共通の親（SkelRoot）の下に置く必要があるので、まとめる親を作る
+                wrap = re.sub(r"_+", "_", core.sanitize(o.get("name") or roots[0].split("|")[-1])).strip("_") or "rig"
+    kw = dict(
+        file=path, exportRoots=roots, worldspace=True,
+        defaultUSDFormat="usda" if path.endswith(".usda") else "usdc",
+        defaultMeshScheme="none",            # サブディビジョン扱いにしない（他ツールで角が丸まるのを防ぐ）
+        excludeExportTypes=["Cameras", "Lights"],
+        exportComponentTags=False, exportDisplayColor=False, exportUVs=True, exportColorSets=True,
+        exportVisibility=True,
+        exportInstances=False,               # Maya のインスタンスは普通のメッシュとして書く（同じ形はこのツールがまとめ直す。
+                                             # USD のネイティブインスタンスのままだと、マテリアルの割り当てが他ツールで失われる）
+        exportSkels="auto" if o.get("rig") else "none", exportSkin="auto" if o.get("rig") else "none",
+        exportBlendShapes=bool(o.get("rig")),
+        staticSingleSample=True,
+    )
+    # 3D トラッキング: 選択にカメラがあれば書き出す（選んでいないカメラは今までどおり入れない）。
+    # カメラ・ロケーターの値は、書き出したあとで Maya のワールド行列から書き直す（_write_track）
+    cams = [r for r in roots if _camera_shape(r)]
+    locs = _locators_in(roots)
+    if cams:
+        kw["excludeExportTypes"] = ["Lights"]
+    if wrap:
+        kw.update(rootPrim=wrap, rootPrimType="xform")
+    frames = None
+    track_extra = [_camera_shape(c) for c in cams] + _ancestors(cams + locs)
+    if o.get("animation") and _is_animated(roots, track_extra):
+        kw.update(frameRange=(cmds.playbackOptions(q=True, min=True), cmds.playbackOptions(q=True, max=True)),
+                  eulerFilter=True)
+        frames = kw["frameRange"]
+    if o.get("materials"):
+        kw.update(shadingMode="useRegistry", convertMaterialsTo=["UsdPreviewSurface"])
+    else:
+        kw.update(shadingMode="none")
+    try:
+        _call_usd(cmds.mayaUSDExport, kw)
+    except RuntimeError as e:
+        if not o.get("rig") or "skin" not in str(e).lower():
+            raise
+        # スキンのあとで形が変わるメッシュ（スムーズや結合など）があると Maya USD は書き出し全体を止める。
+        # その場合はリグなし（今の形）で書き出し直して、ストック自体は成功させる
+        core.notify("リグを書き出せないメッシュがあるので、リグなし（今の形）でストックします: %s" % str(e).splitlines()[0][:200],
+                    error=True)
+        kw.update(exportSkels="none", exportSkin="none", exportBlendShapes=False)
+        kw.pop("rootPrim", None)
+        kw.pop("rootPrimType", None)
+        _call_usd(cmds.mayaUSDExport, kw)
+    if frames:
+        try:
+            n_fix = _fix_root_translate(path, roots, frames)
+            if n_fix:
+                core.log("Maya USD が cm のまま書いた動く移動を直しました: %d 個" % n_fix)
+        except Exception as e:
+            core.log("動く移動の単位の補正をスキップ: %s" % e)
+    if cams or locs:
+        _write_track(path, cams, locs, frames)
+    mats = {}
+    if o.get("materials"):
+        shapes = cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="mesh", noIntermediate=True) or []
+        sgs = sorted(set(cmds.listConnections(shapes, type="shadingEngine") or [])) if shapes else []
+        for sg in sgs:
+            sh = None
+            for a in ("aiSurfaceShader", "surfaceShader"):
+                if cmds.attributeQuery(a, node=sg, exists=True):
+                    c = cmds.listConnections(sg + "." + a, s=True, d=False) or []
+                    if c:
+                        sh = c[0]
+                        break
+            if not sh:
+                continue
+            try:
+                cm = extract_material(sh, sg)
+            except Exception as e:
+                core.log("マテリアルを読み取れません %s: %s" % (sh, e))
+                cm = None
+            if cm:
+                # Maya USD はマテリアルを「シェーダー名 + SG」で書き出すことがあるので、どちらの名前でも引けるようにする
+                for k in (sg, sh.split(":")[-1] + "SG", sh.split(":")[-1]):
+                    mats.setdefault(k, cm)
+    return mats
+
+
+# --------------------------------------------------------------------------------------
+# マテリアルの組み立て（共通マテリアル → Maya 標準ノード）
+# --------------------------------------------------------------------------------------
+class _Builder(object):
+    def __init__(self):
+        self.files = {}
+        self.lum_files = set()      # 「アルファはルミナンス」をオンにする file ノード
+        self.alpha_files = set()    # 本物のアルファ（不透明度など）に使う file ノード
+        self.spaces = cmds.colorManagementPrefs(q=True, inputSpaceNames=True) or []
+        self.arnold = cmds.pluginInfo("mtoa", q=True, loaded=True)
+
+    def file_node(self, T, data=False):
+        key = (T.get("file"), T.get("cs"), tuple(T.get("scale", ())), tuple(T.get("offset", ())), T.get("rot"),
+               bool(T.get("invert")))
+        if key in self.files:
+            return self.files[key]
+        f = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        p = cmds.shadingNode("place2dTexture", asUtility=True)
+        for a in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
+                  "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
+                  "vertexCameraOne"):
+            cmds.connectAttr(p + "." + a, f + "." + a, force=True)
+        cmds.connectAttr(p + ".outUV", f + ".uvCoord", force=True)
+        cmds.connectAttr(p + ".outUvFilterSize", f + ".uvFilterSize", force=True)
+        path = T.get("file") or ""
+        cmds.setAttr(f + ".ignoreColorSpaceFileRules", 1)      # ファイル規則で上書きされないように固定
+        if "<UDIM>" in path:
+            # UDIM は UDIM のまま: UV タイリングモードを UDIM (Mari) にして、パスは <UDIM> トークンで入れる
+            cmds.setAttr(f + ".uvTilingMode", 3)
+            cmds.setAttr(f + ".fileTextureName", path, type="string")
+        else:
+            cmds.setAttr(f + ".fileTextureName", path, type="string")
+        cs = usdkit.pick_cs(T.get("cs") or ("raw" if data else "srgb_texture"), self.spaces, "Raw" if data else "sRGB")
+        try:
+            cmds.setAttr(f + ".colorSpace", cs, type="string")
+        except Exception:
+            pass
+        if T.get("scale"):
+            cmds.setAttr(p + ".repeatUV", T["scale"][0], T["scale"][1], type="double2")
+        if T.get("offset"):
+            cmds.setAttr(p + ".offset", T["offset"][0], T["offset"][1], type="double2")
+        if T.get("rot"):
+            cmds.setAttr(p + ".rotateUV", T["rot"])
+        if T.get("invert"):
+            cmds.setAttr(f + ".invert", 1)
+        self.files[key] = f
+        return f
+
+    def build(self, cm, target, sg=None):
+        table = TABLES[target][0]
+        sh = cmds.shadingNode(target, asShader=True, name=core.sanitize(cm.get("name") or "material"))
+        for key, attr in table.items():
+            P = cm.get(key)
+            if not P or not cmds.attributeQuery(attr, node=sh, exists=True):
+                continue
+            plug = sh + "." + attr
+            color_attr = cmds.getAttr(plug, type=True) in ("float3", "double3")
+            is_color = usdkit.KIND[key] == "c"
+            v = P.get("value")
+            if v is not None:
+                if key == "emission_weight" and target == "openPBRSurface":
+                    v = v * OPBR_EMISSION_SCALE
+                try:
+                    if color_attr:
+                        c = list(v)[:3] if isinstance(v, (list, tuple)) else [v] * 3
+                        cmds.setAttr(plug, c[0], c[1], c[2], type="double3")
+                    else:
+                        cmds.setAttr(plug, float(v[0] if isinstance(v, (list, tuple)) else v))
+                except Exception:
+                    pass
+            T = P.get("tex")
+            if not T:
+                continue
+            f = self.file_node(T, data=not is_color)
+            ch = T.get("ch", "rgb" if is_color else "r")
+            if key in LUMINANCE_KEYS and not color_attr and ch in ("r", "rgb"):
+                # Maya の作法: 白黒のマップ（メタル・ラフネス）は「アルファはルミナンス」をオンにして outAlpha でつなぐ。
+                # グレースケールの画像なら R と同じ値で、アルファの無い画像でも outAlpha が真っ白（1）にならない
+                ch = "lum"
+            if ch == "lum" or (key in LUMINANCE_KEYS and color_attr):
+                self.lum_files.add(f)
+            elif ch == "a":
+                self.alpha_files.add(f)     # 本物のアルファを使うファイル（ルミナンスにしてはいけない）
+            one = {"r": "outColorR", "g": "outColorG", "b": "outColorB", "a": "outAlpha", "lum": "outAlpha",
+                   "rgb": "outColorR"}[ch]
+            if color_attr and (is_color or ch == "rgb"):
+                cmds.connectAttr(f + ".outColor", plug, force=True)
+            elif color_attr:
+                for c in "RGB":
+                    cmds.connectAttr(f + "." + one, plug + c, force=True)
+            else:
+                cmds.connectAttr(f + "." + one, plug, force=True)
+        for f in self.lum_files - self.alpha_files:
+            cmds.setAttr(f + ".alphaIsLuminance", 1)
+        n = cm.get("normal")
+        if n and n.get("tex") and cmds.attributeQuery("normalCamera", node=sh, exists=True):
+            f = self.file_node(dict(n["tex"], cs="raw"), data=True)
+            if self.arnold:
+                nm = cmds.shadingNode("aiNormalMap", asUtility=True)
+                cmds.connectAttr(f + ".outColor", nm + ".input", force=True)
+                cmds.setAttr(nm + ".strength", float(n.get("strength", 1.0)))
+                cmds.setAttr(nm + ".invertY", bool(n.get("flip_y")))
+                cmds.connectAttr(nm + ".outValue", sh + ".normalCamera", force=True)
+            else:
+                b = cmds.shadingNode("bump2d", asUtility=True)
+                cmds.setAttr(b + ".bumpInterp", 1)
+                cmds.connectAttr(f + ".outAlpha", b + ".bumpValue", force=True)
+                cmds.connectAttr(b + ".outNormal", sh + ".normalCamera", force=True)
+        elif cm.get("bump") and cm["bump"].get("tex") and cmds.attributeQuery("normalCamera", node=sh, exists=True):
+            f = self.file_node(dict(cm["bump"]["tex"], cs="raw"), data=True)
+            cmds.setAttr(f + ".alphaIsLuminance", 1)
+            b = cmds.shadingNode("bump2d", asUtility=True)
+            cmds.setAttr(b + ".bumpInterp", 0)
+            cmds.setAttr(b + ".bumpDepth", float(cm["bump"].get("depth", 1.0)))
+            cmds.connectAttr(f + ".outAlpha", b + ".bumpValue", force=True)
+            cmds.connectAttr(b + ".outNormal", sh + ".normalCamera", force=True)
+        d = cm.get("displacement")
+        if sg and d and d.get("tex"):
+            f = self.file_node(dict(d["tex"], cs="raw"), data=True)
+            cmds.setAttr(f + ".alphaIsLuminance", 1)
+            ds = cmds.shadingNode("displacementShader", asShader=True)
+            cmds.connectAttr(f + ".outAlpha", ds + ".displacement", force=True)
+            try:
+                cmds.setAttr(ds + ".scale", float(d.get("scale", 1.0)))
+            except Exception:
+                pass
+            cmds.connectAttr(ds + ".displacement", sg + ".displacementShader", force=True)
+        return sh
+
+
+def _target_for(cm, pref):
+    exists = lambda t: t in _node_types()
+    if pref and pref != "auto" and pref in TABLES and exists(pref):
+        return pref
+    src = cm.get("source_type")
+    if src in ("standardSurface", "openPBRSurface", "aiStandardSurface", "aiFlat", "aiToon") and exists(src):
+        return src
+    if cm.get("model") == "openpbr" and exists("openPBRSurface"):
+        return "openPBRSurface"
+    # Maya の現場の標準は Arnold の aiStandardSurface（MtoA が読み込まれていれば）。無ければ Maya 標準の standardSurface
+    if exists("aiStandardSurface") and cmds.pluginInfo("mtoa", q=True, loaded=True):
+        return "aiStandardSurface"
+    return "standardSurface"
+
+
+def _needs_cutout(cm):
+    """不透明度（切り抜き）を使うマテリアルか。Arnold では形状側の Opaque を切らないと不透明度が効かない"""
+    op = cm.get("opacity") or {}
+    v = op.get("value")
+    return bool(op.get("tex")) or (v is not None and float(v[0] if isinstance(v, (list, tuple)) else v) < 0.999)
+
+
+def _set_not_opaque(nodes):
+    for n in nodes:
+        shapes = [n] if cmds.nodeType(n) == "mesh" else (cmds.listRelatives(n, shapes=True, fullPath=True, noIntermediate=True) or [])
+        for sh in shapes:
+            if cmds.attributeQuery("aiOpaque", node=sh, exists=True):
+                try:
+                    cmds.setAttr(sh + ".aiOpaque", 0)
+                except Exception:
+                    pass
+
+
+# --------------------------------------------------------------------------------------
+# マテリアルのストックの割り当て（core.assign_material_stock）
+# --------------------------------------------------------------------------------------
+def material_targets():
+    """選択からマテリアルの割り当て先: メッシュ × 今付いているシェーディンググループごと（選んだフェースはそのフェース）"""
+    sel = cmds.ls(sl=True, long=True) or []
+    out, seen = [], set()
+    faces = {}
+    shapes = []
+    for s_ in sel:
+        if "." in s_.split("|")[-1]:
+            if ".f[" in s_:
+                obj = cmds.ls(s_, objectsOnly=True, long=True) or []
+                if obj:
+                    faces.setdefault(obj[0], []).append(s_)
+            continue
+        if cmds.nodeType(s_) == "mesh":
+            shapes.append(s_)
+        else:
+            shapes += cmds.listRelatives(s_, allDescendents=True, type="mesh", fullPath=True, noIntermediate=True) or []
+    for sh in shapes:
+        if sh in seen or cmds.getAttr(sh + ".intermediateObject"):
+            continue
+        seen.add(sh)
+        tr = (cmds.listRelatives(sh, parent=True, fullPath=True) or [sh])[0]
+        sgs = sorted(set(cmds.listConnections(sh, type="shadingEngine") or []))
+        if not sgs:
+            out.append({"key": (sh, None), "object": tr, "objects": [tr, sh], "material": []})
+        for sg in sgs:
+            shader = (cmds.listConnections(sg + ".surfaceShader") or [""])[0]
+            out.append({"key": (sh, sg), "object": tr, "objects": [tr, sh], "material": [n for n in (shader, sg) if n]})
+    for obj, fs in faces.items():
+        tr = obj if cmds.nodeType(obj) != "mesh" else (cmds.listRelatives(obj, parent=True, fullPath=True) or [obj])[0]
+        out.append({"key": (fs, None), "object": tr, "objects": [tr, obj], "material": []})
+    return out
+
+
+def _members_of(sg, shape):
+    """シェーディンググループの中で、このメッシュ（とそのフェース）に当たるもの"""
+    mem = cmds.sets(sg, q=True) or []
+    if not mem:
+        return []
+    tr = (cmds.listRelatives(shape, parent=True, fullPath=True) or [""])[0]
+    out = []
+    for m in mem:
+        o = cmds.ls(m, objectsOnly=True, long=True) or []
+        if o and o[0] in (shape, tr):
+            out.append(m)
+    return out
+
+
+def assign_materials(plan, mats, stock):
+    """plan [(target, key)] → そのストックのマテリアルを aiStandardSurface（Arnold が無ければ standardSurface）で作って割り当てる。
+    同じストックの同じマテリアルが前に作ってあれば、それを使う。target が None のものは作るだけ"""
+    b = _Builder()
+    built, done = {}, []
+    tag = "spuStock"
+    existing = {}
+    for sh in set(cmds.ls("::*." + tag, objectsOnly=True) or []):
+        try:
+            existing[cmds.getAttr(sh + "." + tag)] = sh
+        except Exception:
+            pass
+    cmds.undoInfo(openChunk=True, chunkName="StockPasteUSD_assign")
+    try:
+        for t, key in plan:
+            cm = mats[key]
+            ident = "%s/%s" % (stock.id, key)
+            if key not in built:
+                sh = existing.get(ident)
+                if sh and cmds.objExists(sh):
+                    sg = (cmds.listConnections(sh + ".outColor", type="shadingEngine") or [None])[0]
+                else:
+                    sh, sg = None, None
+                if not sg:
+                    nm = core.sanitize(cm.get("name") or "material")
+                    if cmds.objExists(nm):          # 同じ名前（貼る前のマテリアルなど）があると末尾の番号が変わって紛らわしい
+                        cm = dict(cm, name="%s_%s" % (nm, (stock.meta.get("source") or {}).get("app") or "stock"))
+                    sh = b.build(cm, _target_for(cm, core.opt("material_target")))
+                    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=sh + "SG")
+                    cmds.connectAttr(sh + ".outColor", sg + ".surfaceShader", force=True)
+                    if not cmds.attributeQuery(tag, node=sh, exists=True):
+                        cmds.addAttr(sh, longName=tag, dataType="string")
+                    cmds.setAttr(sh + "." + tag, ident, type="string")
+                    done.append(sh)
+                built[key] = sg
+            if t is None:
+                continue
+            target, old_sg = t["key"]
+            if isinstance(target, list):                  # 選んだフェース
+                members = target
+            elif old_sg:
+                members = _members_of(old_sg, target) or [target]
+            else:
+                members = [target]
+            cmds.sets(members, e=True, forceElement=built[key])
+            if _needs_cutout(cm):
+                _set_not_opaque(t["objects"][1:] or [t["object"]])
+            if t["object"] not in done:
+                done.append(t["object"])
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return done
+
+
+# --------------------------------------------------------------------------------------
+# 読み込み
+# --------------------------------------------------------------------------------------
+def import_usd(path, mats, o):
+    _ensure_usd()
+    _BEFORE_CURVES[0] = len(cmds.ls(type=("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")) or [])
+    before = set(cmds.ls(assemblies=True, long=True) or [])
+    cmds.undoInfo(openChunk=True, chunkName="StockPasteUSD")
+    new = []
+    try:
+        try:
+            if clean_tmp_namespaces():
+                core.log("前のペーストを Undo したときの残りを片付けました")
+        except Exception:
+            pass
+        # 一時名前空間に読み込む: 名前の衝突が起きないので USD のマテリアル名と確実に対応が取れる
+        tmp, i = "SPUSD_TMP", 0
+        while cmds.namespace(exists=":" + tmp):
+            i += 1
+            tmp = "SPUSD_TMP%d" % i
+        prev = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
+        cmds.namespace(add=tmp, parent=":")
+        try:
+            _import_into(tmp, prev, path, mats, o)
+        finally:
+            # 途中で失敗しても一時名前空間には残さない（残すと、次のペーストの片付け（clean_tmp_namespaces）で
+            # 読み込んだもの・ユーザーがその後に手を加えたものごと消えてしまう）
+            _release_tmp_namespace(tmp, o.get("namespace"))
+        new = [n for n in (cmds.ls(assemblies=True, long=True) or []) if n not in before]
+        if new:
+            cmds.select(new, replace=True)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return [n.split("|")[-1] for n in new]
+
+
+def _release_tmp_namespace(tmp, want):
+    """一時名前空間を、指定の名前空間に変える（want があるとき）か、ルートにまとめる"""
+    if not cmds.namespace(exists=":" + tmp):
+        return
+    try:
+        if want:
+            ns, base, i = core.sanitize(want), core.sanitize(want), 1
+            while cmds.namespace(exists=":" + ns):
+                ns = "%s%d" % (base, i)
+                i += 1
+            cmds.namespace(rename=(":" + tmp, ns), parent=":")
+            return
+    except Exception as e:
+        core.log("名前空間を付けられません（名前空間なしで貼ります）: %s" % e)
+    cmds.namespace(removeNamespace=":" + tmp, mergeNamespaceWithRoot=True)
+
+
+def _import_into(tmp, prev, path, mats, o):
+    cmds.namespace(set=":" + tmp)
+    try:
+        _call_usd(cmds.mayaUSDImport, dict(file=path, primPath="/", readAnimData=bool(o.get("animation")),
+                                           shadingMode=[["useRegistry", "UsdPreviewSurface"]],
+                                           preferredMaterial="none"))
+        if mats:
+            b = _Builder()
+            for sg in cmds.ls(tmp + ":*", type="shadingEngine") or []:
+                cm = mats.get(usdkit.nkey(sg.split(":")[-1]))
+                if not cm:
+                    continue
+                old = cmds.listConnections(sg + ".surfaceShader", s=True, d=False) or []
+                try:
+                    sh = disp = None
+                    nat = cm.get("native") or {}
+                    if nat.get("app") == "maya" and o.get("native_materials", True):
+                        # Maya から来たマテリアルは、元のシェーディングネットワークをそのまま作り直す
+                        try:
+                            r = _rebuild_network(nat)
+                            if r:
+                                sh, disp = r
+                        except Exception as e:
+                            core.log("元のシェーディングネットワークを作り直せません（標準ノードで組みます） %s: %s" % (sg, e))
+                            sh = None
+                    if sh is None:
+                        sh = b.build(cm, _target_for(cm, o.get("material_target")), sg)
+                    out = "outColor" if cmds.attributeQuery("outColor", node=sh, exists=True) else "message"
+                    cmds.connectAttr(sh + "." + out, sg + ".surfaceShader", force=True)
+                    if disp:
+                        da = "displacement" if cmds.attributeQuery("displacement", node=disp, exists=True) else "outColor"
+                        cmds.connectAttr(disp + "." + da, sg + ".displacementShader", force=True)
+                    if old:
+                        cmds.delete(old)
+                    if _needs_cutout(cm):
+                        _set_not_opaque(cmds.ls(cmds.sets(sg, q=True) or [], objectsOnly=True, long=True) or [])
+                    _fix_names(sg, sh, cm, nat if sh and nat.get("app") == "maya" else None, tmp)
+                except Exception as e:
+                    core.log("マテリアルを組み立てられません %s: %s" % (sg, e))
+        if o.get("instance_groups"):
+            try:
+                share_instances(o["instance_groups"], tmp)
+            except Exception as e:
+                core.log("同じ形のメッシュをインスタンスにできません（そのまま貼ります）: %s" % e)
+        pcs = _point_cache_info(path)
+        if pcs:
+            t_pc = time.time()
+            try:
+                n_pc = _attach_point_cache(pcs, tmp)
+            except Exception as e:      # pxrUsdStageNode が無い Maya USD など
+                n_pc = 0
+                core.notify("頂点アニメーションを付けられません（最初の形のまま貼ります）: %s" % e, error=True)
+            core.log("頂点アニメーションを USD から直接読むデフォーマーで付けました: %d 個（%.2fs）" % (n_pc, time.time() - t_pc))
+        _drop_material_scopes(path, tmp)
+        try:
+            _finish_track(path, tmp)
+        except Exception as e:
+            core.log("カメラ・ロケーターの仕上げをスキップ: %s" % e)
+    finally:
+        try:
+            cmds.namespace(set=prev)
+        except Exception:
+            cmds.namespace(set=":")
+
+
+def _finish_track(path, ns):
+    """3D トラッキング: ロケーター（stockPaste:locator）に locator のシェイプを付ける（Maya USD は空のトランスフォームとして読む）。
+    カメラはフィルムフィット（stockPaste:filmFit）を戻し、解像度がシーンと違えば知らせる"""
+    from pxr import Usd, UsdGeom
+    from . import track
+    st = Usd.Stage.Open(path, Usd.Stage.LoadNone)
+    n_loc, warn = 0, []
+    fits = {v: k for k, v in _FILM_FIT.items()}
+
+    def node_of(prim):
+        # m などのシーンでは Maya USD が単位の変換用のグループ（…_converted）の下に読み込むので、パスの末尾で探す
+        tail = "|" + "|".join("%s:%s" % (ns, s) for s in str(prim.GetPath()).strip("/").split("/"))
+        for n in cmds.ls("%s:%s" % (ns, prim.GetName()), long=True, type="transform") or []:
+            if n == tail or n.endswith(tail):
+                return n
+        return None
+
+    for prim in st.Traverse():
+        if prim.IsA(UsdGeom.Camera):
+            n = node_of(prim)
+            shp = _camera_shape(n) if n else None
+            if not shp:
+                continue
+            a = prim.GetAttribute(track.FIT_ATTR)
+            if a and a.HasAuthoredValue() and str(a.Get()) in fits:
+                cmds.setAttr(shp + ".filmFit", fits[str(a.Get())])
+            r = prim.GetAttribute(track.RES_ATTR)
+            if r and r.HasAuthoredValue():
+                w, h = (int(v) for v in r.Get())
+                pa_ = prim.GetAttribute(track.PA_ATTR)
+                pa = float(pa_.Get()) if pa_ and pa_.HasAuthoredValue() else 1.0
+                sw, sh = cmds.getAttr("defaultResolution.width"), cmds.getAttr("defaultResolution.height")
+                spa = float(cmds.getAttr("defaultResolution.pixelAspect") or 1.0)
+                if abs(w * pa / float(h) - sw * spa / float(sh)) > 1e-3:
+                    warn.append("%s（%dx%d・ピクセル比 %g）" % (prim.GetName(), w, h, pa))
+            continue
+        a = prim.GetAttribute(track.LOCATOR_ATTR)
+        if not (a and a.HasAuthoredValue() and a.Get()):
+            continue
+        n = node_of(prim)
+        if not n or cmds.listRelatives(n, shapes=True):
+            continue
+        cmds.createNode("locator", parent=n, name=n.split("|")[-1].split(":")[-1] + "Shape")
+        n_loc += 1
+    if n_loc:
+        core.log("ロケーターを %d 個作りました" % n_loc)
+    if warn:
+        core.notify("カメラの画像の縦横比がシーンのレンダリング解像度と違います（同じ画にするには解像度を合わせてください）: %s"
+                    % ", ".join(warn[:5]), error=True)
+
+
+def _drop_material_scopes(path, ns):
+    """マテリアルだけを入れる USD の Scope（/mtl など）は Maya USD が空のトランスフォームとして読むので消す"""
+    try:
+        from pxr import Usd
+        st = Usd.Stage.Open(path, Usd.Stage.LoadNone)
+        for n in cmds.ls(ns + ":*", assemblies=True, long=True) or []:
+            if cmds.listRelatives(n, allDescendents=True):
+                continue
+            prim = st.GetPrimAtPath("/" + n.split("|")[-1].split(":")[-1])
+            if prim and prim.GetTypeName() == "Scope":
+                cmds.delete(n)
+    except Exception as e:
+        core.log("マテリアルの入れ物を片付けられません: %s" % e)
+
+
+def _fix_names(sg, sh, cm, nat, ns):
+    """
+    Maya USD はシェーディンググループを USD のマテリアル名で作るので、同じ名前でシェーダーを作ると
+    Maya が末尾の番号をずらす（aiStandardSurface1 → aiStandardSurface2、Material #150 → #157 など）。
+    シェーディンググループを「名前 + SG」にして、シェーダーを元の名前に戻す
+    （名前がずれると、Painter のテクスチャセット名との対応も取れなくなる）
+    """
+    want = (nat.get("root") or "").split(":")[-1] if nat else None
+    if not want:
+        want = core.sanitize(cm.get("name") or sg.split(":")[-1])
+    leaf = sg.split(":")[-1]
+    try:
+        if leaf == want or not leaf.lower().endswith("sg"):
+            sg = cmds.rename(sg, "%s:%sSG" % (ns, leaf))
+        if sh and sh.split(":")[-1] != want and cmds.nodeType(sh) != "shadingEngine":
+            cmds.rename(sh, "%s:%s" % (ns, want))
+    except Exception as e:
+        core.log("マテリアルの名前を直せません %s: %s" % (sg, e))
+
+
+# --------------------------------------------------------------------------------------
+# 頂点アニメーション（毎フレームの頂点位置）
+# --------------------------------------------------------------------------------------
+def _point_cache_info(path):
+    try:
+        from pxr import Sdf
+        layer = Sdf.Layer.FindOrOpen(path)
+        info = dict(layer.customLayerData).get("stockPaste:pointCache") if layer else None
+        return dict(info) if info else None
+    except Exception:
+        return None
+
+
+def _attach_point_cache(info, ns):
+    """
+    Maya の USD 読み込みは頂点アニメーションをフレームごとのメッシュ（ブレンドシェイプのターゲット）にするため、
+    フレーム数 × メッシュ数のノードができて非常に重い。最初の形だけを読み込んだメッシュに、
+    USD から毎フレームの頂点を読む pxrUsdPointBasedDeformerNode を付ける（Maya USD に含まれる標準のノード）。
+    """
+    prims = info.get("prims") or []
+    if isinstance(prims, str):
+        prims = [x for x in prims.split("\n") if x]
+    if not prims:
+        return 0
+    sn = cmds.createNode("pxrUsdStageNode", name="stockPastePointCache")
+    cmds.setAttr(sn + ".filePath", info["file"], type="string")
+    n = 0
+    for p in prims:
+        comps = [c for c in str(p).split("/") if c]
+        dag = "|" + "|".join("%s:%s" % (ns, c) for c in comps)
+        if not cmds.objExists(dag):
+            cand = cmds.ls("%s:%s" % (ns, comps[-1]), long=True) or []
+            dag = cand[0] if len(cand) == 1 else None
+        if not dag:
+            core.log("頂点アニメーションの付け先が見つかりません: %s" % p)
+            continue
+        shapes = [dag] if cmds.nodeType(dag) == "mesh" else (
+            cmds.listRelatives(dag, shapes=True, noIntermediate=True, fullPath=True, type="mesh") or [])
+        if not shapes:
+            continue
+        try:
+            d = cmds.deformer(shapes[0], type="pxrUsdPointBasedDeformerNode", name="pointCache_" + comps[-1])[0]
+            cmds.connectAttr(sn + ".outUsdStage", d + ".inUsdStage")
+            cmds.setAttr(d + ".primPath", p, type="string")
+            cmds.connectAttr("time1.outTime", d + ".time")
+        except Exception as e:
+            core.log("頂点アニメーションを付けられません %s: %s" % (p, e))
+            continue
+        try:
+            cmds.polyNormalPerVertex(shapes[0], unFreezeNormal=True)   # 動きに合わせて法線を計算し直す
+        except Exception:
+            pass
+        n += 1
+    return n
+
+
+# --------------------------------------------------------------------------------------
+# 同じ形のメッシュをインスタンスに（ストックでまとめた組を、Maya のシェイプのインスタンスに戻す）
+# --------------------------------------------------------------------------------------
+def share_instances(groups, ns):
+    """groups: [[USD のプリムのパス, ...], ...]。各組の先頭のシェイプを、残りのトランスフォームでも共有する。
+    マテリアルの割り当て（面ごとのものも）は先頭と同じにする。戻り値: インスタンスにした数"""
+    import maya.api.OpenMaya as om2
+    t0 = time.time()
+
+    def dag(usd_path):
+        return "|" + "|".join("%s:%s" % (ns, e) for e in usd_path.strip("/").split("/"))
+
+    def shape_of(t):
+        for sh in cmds.listRelatives(t, shapes=True, fullPath=True, noIntermediate=True) or []:
+            if cmds.nodeType(sh) == "mesh":
+                return sh
+        return None
+
+    def counts(sh):
+        fn = om2.MFnMesh(om2.MSelectionList().add(sh).getDagPath(0))
+        return fn.numVertices, fn.numPolygons, fn.numFaceVertices, fn.numUVs()
+
+    done = 0
+    pending = []
+    for g in groups:
+        ts = [t for t in (dag(p) for p in g) if cmds.objExists(t)]
+        if len(ts) < 2:
+            continue
+        src_t = ts[0]
+        src_s = shape_of(src_t)
+        if not src_s or cmds.listRelatives(src_s, allParents=True) and len(cmds.listRelatives(src_s, allParents=True)) > 1:
+            continue
+        key = counts(src_s)
+        sname = src_s.split("|")[-1]
+        # 先頭の割り当て: (SG, 面の指定 or None)
+        assign = []
+        for sg in cmds.listSets(object=src_s, type=1) or []:
+            for m in cmds.ls(cmds.sets(sg, q=True) or [], long=True):
+                base, _, comp = m.partition(".")
+                if base in (src_s, src_t):
+                    assign.append((sg, comp or None))
+        targets = []
+        for t in ts[1:]:
+            sh = shape_of(t)
+            if sh and counts(sh) == key:
+                targets.append(t)
+        if not targets:
+            continue
+        cmds.delete([x for t in targets for x in cmds.listRelatives(t, shapes=True, fullPath=True) or []])
+        for t in targets:
+            cmds.parent(src_s, t, add=True, shape=True)
+            pending.append((t + "|" + sname, assign))
+        done += len(targets)
+    # マテリアルの割り当ては、SG ごとにまとめて 1 回で（1 つずつより速い）
+    per_sg = {}
+    for inst, assign in pending:
+        for sg, comp in assign:
+            per_sg.setdefault(sg, []).append(inst + ("." + comp if comp else ""))
+    for sg, members in per_sg.items():
+        try:
+            cmds.sets(members, e=True, forceElement=sg)
+        except Exception as e:
+            core.log("インスタンスにマテリアルを付けられません %s: %s" % (sg, e))
+    if done:
+        core.log("同じ形のメッシュをインスタンスにしました: %d 個（%.2fs）" % (done, time.time() - t0))
+    return done
+
+
+# --------------------------------------------------------------------------------------
+# 動きだけ貼る: 動きのストックを、選んだキャラのジョイント・ブレンドシェイプ・ノードに名前で付ける
+# --------------------------------------------------------------------------------------
+def _short(n):
+    return n.split("|")[-1].split(":")[-1]
+
+
+def apply_animation(data, o):
+    import maya.api.OpenMaya as om2
+    import maya.api.OpenMayaAnim as oma2
+
+    roots = _roots()
+    nodes = []
+    for r in roots:
+        nodes.append(r)
+        nodes += cmds.listRelatives(r, allDescendents=True, fullPath=True, type="transform") or []
+    by_name = {}
+    for n in nodes:
+        by_name.setdefault(_short(n), n)
+        by_name.setdefault(usdkit.nkey(_short(n)), n)
+    fps = mel_fps()
+    tcps = float(data.get("tcps") or 24.0)
+    frames = [t / tcps * fps for t in data["times"]]
+    mtimes = om2.MTimeArray([om2.MTime(f, om2.MTime.uiUnit()) for f in frames])
+    rep = {"joints": 0, "shapes": 0, "xforms": 0, "missing": []}
+    G = lambda m: om2.MMatrix([x for row in m for x in row])
+
+    def key(node, attr, values):
+        plug = om2.MSelectionList().add(node + "." + attr).getPlug(0)
+        if plug.isLocked:
+            return
+        for c in cmds.listConnections(node + "." + attr, s=True, d=False, type="animCurve") or []:
+            cmds.delete(c)
+        fn = oma2.MFnAnimCurve()
+        fn.create(plug, oma2.MFnAnimCurve.kAnimCurveTA if attr.startswith("rotate") else oma2.MFnAnimCurve.kAnimCurveTL
+                  if attr.startswith("translate") else oma2.MFnAnimCurve.kAnimCurveTU)
+        fn.addKeys(mtimes, om2.MDoubleArray(values), oma2.MFnAnimCurve.kTangentLinear, oma2.MFnAnimCurve.kTangentLinear)
+
+    def apply_mats(node, mats, joint=False):
+        """ローカル行列の列 → translate / rotate / scale のキー（ジョイントは jointOrient・rotateAxis を考慮）"""
+        ro = cmds.getAttr(node + ".rotateOrder")
+        jo = om2.MQuaternion()
+        if joint:
+            jo = om2.MEulerRotation([math.radians(v) for v in cmds.getAttr(node + ".jointOrient")[0]]).asQuaternion()
+        ra = om2.MEulerRotation([math.radians(v) for v in cmds.getAttr(node + ".rotateAxis")[0]]).asQuaternion()
+        tx, ty, tz, rx, ry, rz, sx, sy, sz = [], [], [], [], [], [], [], [], []
+        prev = None
+        for m in mats:
+            tm = om2.MTransformationMatrix(m)
+            t = tm.translation(om2.MSpace.kTransform)
+            s = tm.scale(om2.MSpace.kTransform)
+            q = tm.rotation(asQuaternion=True)
+            r = ra.inverse() * q * jo.inverse()          # Maya: M = S * RA * R * JO * T
+            e = r.asEulerRotation()
+            e.reorderIt(ro)
+            if prev is not None:
+                e.setToClosestSolution(prev)
+            prev = e
+            tx.append(t.x); ty.append(t.y); tz.append(t.z)
+            rx.append(e.x); ry.append(e.y); rz.append(e.z)
+            sx.append(s[0]); sy.append(s[1]); sz.append(s[2])
+        for a, v in (("translateX", tx), ("translateY", ty), ("translateZ", tz), ("rotateX", rx), ("rotateY", ry),
+                     ("rotateZ", rz), ("scaleX", sx), ("scaleY", sy), ("scaleZ", sz)):
+            key(node, a, v)
+
+    def parent_world(node, f):
+        p = cmds.listRelatives(node, parent=True, fullPath=True)
+        if not p:
+            return om2.MMatrix()
+        return om2.MMatrix(cmds.getAttr(p[0] + ".worldMatrix", time=f))
+
+    cmds.undoInfo(openChunk=True, chunkName="StockPasteUSD 動き")
+    try:
+        # オブジェクトの動き（キャラ全体の移動など）を先に付ける（ルートジョイントのワールド位置の計算で使う）
+        for X in data.get("xforms", []):
+            node = by_name.get(X["name"]) or by_name.get(usdkit.nkey(X["name"]))
+            if node is None and X.get("is_root") and len(roots) == 1:
+                node = roots[0]                          # 一番上のノード: 名前が違っても選んだノードに付ける
+            if node is None or cmds.nodeType(node) == "joint":
+                if node is None:
+                    rep["missing"].append(X["name"])
+                continue
+            apply_mats(node, [G(m) for m in X["local"]])
+            rep["xforms"] += 1
+        for S in data.get("skeletons", []):
+            # ジョイントは階層のパス（ルートジョイントからの名前の並び）で対応付ける。
+            # Maya は親が違えば同じ名前のジョイントを作れるので、名前だけだと取り違える
+            by_path, by_name_j, count = {}, {}, {}
+            for r in roots:
+                for j in cmds.listRelatives(r, allDescendents=True, fullPath=True, type="joint") or []:
+                    parts, cur = [], j
+                    while cur and cmds.nodeType(cur) == "joint":
+                        parts.insert(0, _short(cur))
+                        par = cmds.listRelatives(cur, parent=True, fullPath=True)
+                        cur = par[0] if par else None
+                    by_path.setdefault("/".join(parts), j)
+                    by_name_j.setdefault(_short(j), j)
+                    count[_short(j)] = count.get(_short(j), 0) + 1
+            found = {}
+            for i, name in enumerate(S["joints"]):
+                j = by_path.get(S["paths"][i])
+                if j is None and count.get(name) == 1:
+                    j = by_name_j[name]
+                if j is not None:
+                    found[i] = j
+            for i, name in enumerate(S["joints"]):
+                j = found.get(i)
+                if j is None:
+                    rep["missing"].append(name)
+                    continue
+                if S["parents"][i] < 0 or S["parents"][i] not in found:
+                    # ルート（親のジョイントが無い）: スケルトンのワールド行列を通して、実際の親ノードからの相対に直す
+                    mats = []
+                    for k, f in enumerate(frames):
+                        w = G(S["local"][k][i]) * G(S["world"][k])
+                        mats.append(w * parent_world(j, f).inverse())
+                else:
+                    mats = [G(S["local"][k][i]) for k in range(len(frames))]
+                apply_mats(j, mats, joint=True)
+                rep["joints"] += 1
+            if S.get("shapes") and S.get("weights"):
+                bss = set()
+                for r in roots:
+                    for m in cmds.listRelatives(r, allDescendents=True, fullPath=True, type="mesh") or []:
+                        bss.update(cmds.ls(cmds.listHistory(m) or [], type="blendShape") or [])
+                targets = {}
+                for b in bss:
+                    for a in cmds.listAttr(b + ".w", multi=True) or []:
+                        targets.setdefault(usdkit.nkey(a), []).append(b + "." + a)
+                for si, sname in enumerate(S["shapes"]):
+                    plugs = targets.get(usdkit.nkey(sname))
+                    if not plugs:
+                        # Maya USD はブレンドシェイプを「デフォーマー名_ターゲット名」で書くことがある: 後ろが一致するもの（最長）
+                        k_ = usdkit.nkey(sname)
+                        hits = sorted((t for t in targets if t and k_.endswith(t)), key=len, reverse=True)
+                        plugs = targets.get(hits[0]) if hits else None
+                    if not plugs:
+                        rep["missing"].append(sname)
+                        continue
+                    vals = [w[si] for w in S["weights"]]
+                    for pl in plugs:
+                        node, attr = pl.split(".", 1)
+                        key(node, attr, vals)
+                    rep["shapes"] += 1
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return rep
+
+
+# --------------------------------------------------------------------------------------
+# 起動 / 終了（プラグインから呼ばれる）
+# --------------------------------------------------------------------------------------
+def show_window():
+    from . import ui
+    return ui.show_window()
+
+
+def clean_tmp_namespaces():
+    """
+    ペーストを Undo すると、ペースト中に消した仮のノード（マテリアルの仮置きなど）が一時名前空間（SPUSD_TMP）ごと戻ってきて残ることがある
+    （Maya USD の読み込みの Undo はそれを消さない）。次のペーストの最初に片付ける（Undo の直後に消すと Redo で Maya が落ちるため）
+    """
+    left = [ns for ns in (cmds.namespaceInfo(":", listOnlyNamespaces=True) or []) if re.match(r"^SPUSD_TMP\d*$", ns)]
+    if not left:
+        return 0
+    n = 0
+    for ns in left:
+        nodes = cmds.ls(ns + ":*", long=True) or []
+        # メッシュ・ジョイントがあるのは Undo の残りではない（古い版で失敗したペーストの結果など、ユーザーが使っているもの）。
+        # 消さずに名前空間だけ外す
+        if nodes and not cmds.ls(nodes, type=("mesh", "joint", "nurbsCurve", "nurbsSurface")):
+            try:
+                cmds.lockNode(nodes, lock=False)
+            except Exception:
+                pass
+            dag = [x for x in nodes if x.startswith("|")]
+            roots = [x for x in dag if not any(x.startswith(y + "|") for y in dag if y != x)]
+            rest = [x for x in nodes if not x.startswith("|")]
+            for grp in (roots, rest):
+                for x in grp:
+                    if cmds.objExists(x):
+                        try:
+                            cmds.delete(x)
+                            n += 1
+                        except Exception:
+                            pass
+        try:
+            cmds.namespace(removeNamespace=":" + ns, mergeNamespaceWithRoot=True)
+        except Exception:
+            pass
+    return n
+
+
+def startup():
+    if cmds.about(batch=True):
+        return
+    if cmds.menu(MENU, exists=True):
+        cmds.deleteUI(MENU)
+    cmds.menu(MENU, label="Stock USD", parent="MayaWindow", tearOff=True)
+    cmds.menuItem(label="選択をストック", command="import maya.mel; maya.mel.eval('stockUsdCopy')")
+    cmds.menuItem(label="最新のストックをペースト", command="import maya.mel; maya.mel.eval('stockUsdPaste')")
+    cmds.menuItem(divider=True)
+    cmds.menuItem(label="Stock Paste USD ウィンドウ...", command="import maya.mel; maya.mel.eval('stockUsdPasteUI')")
+    core.init(__import__(__name__, fromlist=["x"]))
+
+
+def shutdown():
+    core.shutdown()
+    try:
+        if cmds.menu(MENU, exists=True):
+            cmds.deleteUI(MENU)
+    except Exception:
+        pass

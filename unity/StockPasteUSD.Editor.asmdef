@@ -1,0 +1,35 @@
+{
+    "name": "StockPasteUSD.Editor",
+    "rootNamespace": "StockPasteUsd",
+    "references": [
+        "Unity.USD.Core",
+        "USD.NET"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.usd.core",
+            "expression": "",
+            "define": "SPU_HAS_USD"
+        },
+        {
+            "name": "com.unity.importer.usd",
+            "expression": "",
+            "define": "SPU_HAS_IMPORTER"
+        },
+        {
+            "name": "com.unity.formats.usd",
+            "expression": "",
+            "define": "SPU_HAS_FORMATS"
+        }
+    ],
+    "noEngineReferences": false
+}

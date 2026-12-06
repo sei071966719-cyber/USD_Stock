@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mainMenu>
+  <menuBar>
+    <subMenu id="stock_paste_usd_menu">
+      <label>Stock USD</label>
+      <scriptItem id="stock_paste_usd_copy">
+        <label>選択をストック</label>
+        <scriptCode><![CDATA[import stock_paste_usd.core as c; c.stock_copy()]]></scriptCode>
+      </scriptItem>
+      <scriptItem id="stock_paste_usd_paste">
+        <label>最新のストックをペースト</label>
+        <scriptCode><![CDATA[import stock_paste_usd.core as c; c.paste_latest()]]></scriptCode>
+      </scriptItem>
+      <separatorItem/>
+      <scriptItem id="stock_paste_usd_ui">
+        <label>Stock Paste USD ウィンドウ...</label>
+        <scriptCode><![CDATA[import stock_paste_usd.host_houdini as h; h.show_window()]]></scriptCode>
+      </scriptItem>
+    </subMenu>
+  </menuBar>
+</mainMenu>

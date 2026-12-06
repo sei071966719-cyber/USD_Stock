@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.claude/
+HANDOFF*
+_test/
+*.zip
