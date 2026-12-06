@@ -38,11 +38,79 @@ def has_pxr():
         return False
 
 
+def _fixed_drives():
+    """ローカルのハードディスク（"C:\\" など）。CD や USB、ネットワークドライブは見ない（空のドライブで止まらないように）"""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        mask = k32.GetLogicalDrives()
+        out = []
+        for i in range(26):
+            if mask & (1 << i):
+                d = chr(65 + i) + ":\\"
+                if k32.GetDriveTypeW(ctypes.c_wchar_p(d)) == 3:   # DRIVE_FIXED
+                    out.append(d)
+        return out
+    except Exception:
+        return []
+
+
+def _registry_blender_dirs():
+    """「アプリと機能」に登録された Blender のインストール先（D ドライブなどに入れた場合）"""
+    out = []
+    try:
+        import winreg
+    except Exception:
+        return out
+    path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0)):
+            try:
+                key = winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view)
+            except OSError:
+                continue
+            try:
+                i = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(key, i)
+                    except OSError:
+                        break
+                    i += 1
+                    try:
+                        with winreg.OpenKey(key, name) as sub:
+                            disp = str(winreg.QueryValueEx(sub, "DisplayName")[0])
+                            if not disp.lower().startswith("blender"):
+                                continue
+                            loc = ""
+                            try:
+                                loc = str(winreg.QueryValueEx(sub, "InstallLocation")[0])
+                            except OSError:
+                                pass
+                            if not loc:
+                                try:
+                                    icon = str(winreg.QueryValueEx(sub, "DisplayIcon")[0]).split(",")[0].strip('"')
+                                    loc = os.path.dirname(icon)
+                                except OSError:
+                                    pass
+                            if loc:
+                                out.append(loc)
+                    except OSError:
+                        continue
+            finally:
+                winreg.CloseKey(key)
+    return out
+
+
 def _blender_pythons():
     out = []
     roots = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", "")]
-    for r in filter(None, roots):
+    # 別のドライブの Program Files（D:\Program Files\Blender Foundation など）
+    roots += [d + r"Program Files" for d in _fixed_drives()]
+    for r in filter(None, set(roots)):
         out += glob.glob(os.path.join(r, "Blender Foundation", "Blender *", "*", "python", "bin", "python.exe"))
+    for d in _registry_blender_dirs():
+        out += glob.glob(os.path.join(d, "*", "python", "bin", "python.exe"))
     # Steam 版など
     out += glob.glob(os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Steam", "steamapps", "common", "Blender",
                                   "*", "python", "bin", "python.exe"))

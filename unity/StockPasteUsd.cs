@@ -33,7 +33,7 @@ namespace StockPasteUsd
     [InitializeOnLoad]
     public static class Core
     {
-        public const string Version = "3.0.0";
+        public const string Version = "3.1.0";
         const string AssetRoot = "Assets/StockPasteUSD";
         static double _lastPoll, _lastBeat;
         static UnityEditor.PackageManager.Requests.ListRequest _list;

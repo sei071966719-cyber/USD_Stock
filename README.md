@@ -1,4 +1,4 @@
-# Stock Paste USD v3.0.0
+# Stock Paste USD v3.1.0
 
 起動中の DCC ツールの間で、**USD** を共通形式にしてモデルをコピー＆ペーストするツールです。
 貼り付け先では、マテリアルを **そのツールの標準ノード** と **正しいカラースペース** で組み直します。
@@ -15,6 +15,27 @@
 | Unity 2019.4 以降 | 対応（スキン・ボーン・ウェイト・ブレンドシェイプ付きで、ペーストもストックもできる） | lilToon が入っていれば lilToon（トゥーン用の設定済み）、無ければ URP Lit / HDRP Lit / Standard。テンプレートマテリアルを指定すると、それを複製してテクスチャを差し替え |
 
 ---
+
+## v3.1.0 の変更点（2026/12/06）
+
+いろいろな PC で初回セットアップが通るように、インストーラーを強くしました（ツールの動きは v3.0.0 と同じです）。
+
+- **D ドライブなどに入れた DCC も見つける**: `Program Files` だけでなく、Windows の「インストールされているアプリ」の一覧と、
+  ほかのドライブの `Program Files` も探します。一度も起動していない DCC にもそのまま入ります（3ds Max を除く）
+- **スタジオ向けの設定に対応**: 環境変数 `MAYA_APP_DIR`・`HOME`（Nuke / Houdini / Maya）・`HOUDINI_USER_PREF_DIR`・
+  `BLENDER_USER_SCRIPTS`・`BLENDER_USER_RESOURCES`・`SUBSTANCE_PAINTER_PLUGINS_PATH` が設定されている PC では、
+  DCC が実際に読む場所に入れます（アンインストールも同じ場所から外します）
+- **本体のフォルダの選び方**: `C:\ProgramData` → `C:\Users\Public` → `%LOCALAPPDATA%` の順に、書き込めて半角英数字だけの
+  フォルダを使います（日本語のユーザー名で、ProgramData に書けない PC でも動く場所に入ります）。ほかのユーザーが入れたフォルダが
+  消せない場合も次の候補に進みます
+- **ダウンロードした印を外す**: GitHub からダウンロードした zip のファイルに付く「インターネットから来たファイル」の印を、
+  インストールしたファイルから外します（セキュリティ機能でスクリプトが止められないように）
+- **1 つの DCC で失敗しても止まらない**: 書き込みが拒否された（ウイルス対策・ランサムウェア対策など）DCC だけを飛ばしてほかには入れ、
+  最後にどれが失敗したかと理由のヒントを表示します
+- **Painter 用の Python**: D ドライブなどに入れた Blender の Python も見つけます
+- **Setup ウィンドウ**: 高 DPI（125% / 150% / 200%）の画面で小さくならないように。日本語フォントが無い英語版 Windows でも表示。
+  使えないフォルダ（日本語・`'` を含む）はインストール前に止めます。失敗したときは原因のヒントを日本語で表示します
+- PowerShell が会社のポリシーで制限されている PC では、その旨を表示して止めます（下の「うまく入らないとき」）
 
 ## v3.0.0 の変更点（2026/12/06）
 
@@ -74,8 +95,8 @@
 2. ウィンドウに、この PC で見つかった DCC がバージョンごとに並びます（例: Maya 2025・Maya 2026・3ds Max 2026・Blender 5.2・
    Houdini 21.0・Nuke 17・Substance 3D Painter・Unreal（UE_PYTHONPATH））。**入れたいものにチェック**を入れます
    （見つからないものは灰色で選べません。「すべて選ぶ / 外す」で一括切り替え）。
-3. **本体のフォルダ**を確認します。既定は `C:\ProgramData\StockPasteUSD`（PC の全ユーザー共通）。書き込めない PC（管理者権限が無い）では
-   自動で `%LOCALAPPDATA%\StockPasteUSD` になります。「参照…」で変えられます（選んだフォルダの中に `StockPasteUSD` を作ります。
+3. **本体のフォルダ**を確認します。既定は `C:\ProgramData\StockPasteUSD`（PC の全ユーザー共通）。書き込めない PC では
+   自動で `C:\Users\Public\StockPasteUSD`、それも使えなければ `%LOCALAPPDATA%\StockPasteUSD` になります。「参照…」で変えられます（選んだフォルダの中に `StockPasteUSD` を作ります。
    **半角英数字だけのフォルダ**にしてください。Maya は日本語を含むパスからプラグインを読めません）。
 4. **「インストール」**を押します。進み具合とログがウィンドウの下に出ます。
 5. Maya / 3ds Max / Substance 3D Painter を再起動すると、メインメニューに **「Stock USD」** が出ます。
@@ -93,7 +114,7 @@
 
 インストーラーがすること:
 
-- 本体を `C:\ProgramData\StockPasteUSD` に置く（書けない場合は `%LOCALAPPDATA%\StockPasteUSD`）。
+- 本体を `C:\ProgramData\StockPasteUSD` に置く（書けない場合は `C:\Users\Public\StockPasteUSD` → `%LOCALAPPDATA%\StockPasteUSD`）。
   **Maya は日本語を含むパス（`ドキュメント` など）から Python プラグインを読み込めない**ため、必ず半角英数のフォルダに置きます。
 - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` を作成（起動時に自動で読み込み）。Maya をまだ起動したことがなくても作ります。
 - 3ds Max: 各バージョンの `scripts\startup` に起動スクリプトを作成。
@@ -119,6 +140,23 @@ Maya で「Untrusted Plugin Loading」の警告が出たら **Allow** を押し�
 - **Unreal Engine 5**: `.uproject` の **USD Importer** と **Python Editor Script Plugin** を有効にし（元のファイルは
   `.bak_stockpaste` として保存）、`Content/Python/init_unreal.py` に起動用の 1 行を足します。再起動するとメインメニューに「Stock USD」。
   ペーストしたものは `/Game/StockPasteUSD/<ストック名>` に入ります。
+
+### うまく入らないとき
+
+- **「Windows によって PC が保護されました」と出る**: `StockPasteUSD_Setup.exe` に電子署名が無いためです。「詳細情報」→「実行」で起動できます。
+  気になる場合は exe を使わず `install.bat` をダブルクリックしても同じようにインストールできます（全部の DCC に入ります）。
+  ソースは `setup_src` にあり、`build_setup.bat` で自分でビルドもできます。
+- **ウイルス対策ソフトが exe や bat を止める**: 上と同じく署名が無いためです。除外に追加するか、`install.bat` を使ってください。
+- **ログに `ERROR (maya)` などが出て「一部失敗」になる**: その DCC のフォルダに書き込めませんでした。多いのは Windows セキュリティの
+  「コントロールされたフォルダー アクセス（ランサムウェア対策）」で `ドキュメント` への書き込みが止められている場合です。
+  powershell.exe を許可するか一時的にオフにして、もう一度インストールしてください（ほかの DCC にはすでに入っています）。
+- **「スクリプトの実行が無効」「制限モード」と出る**: 会社の PC などで PowerShell が禁止されています。管理者に相談するか、下の手動インストールをしてください。
+- **3ds Max に入らない**: 一度も起動していない Max には入りません。Max を 1 回起動して閉じてから、もう一度インストールしてください。
+- **DCC が一覧に出ない**: 一度その DCC を起動して閉じてから、Setup を開き直してください（ユーザーフォルダができると見つかります）。
+- **手動で入れる**（PowerShell が使えない PC）: zip の中身を半角英数字だけのフォルダ（例: `C:\Tools\StockPasteUSD`）に置き、次を自分で作ります。
+  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.1.0 C:/Tools/StockPasteUSD/maya`
+  - Blender: `blender\stock_paste_usd_addon` フォルダを Blender のアドオンとしてインストールし、中の `__init__.py` の `@INSTALL_DIR@` を `C:/Tools/StockPasteUSD` に書き換える
+  - Nuke: `%USERPROFILE%\.nuke\menu.py` に `exec(open('C:/Tools/StockPasteUSD/nuke/stock_paste_usd_menu.py', encoding='utf-8').read())  # Stock Paste USD`
 
 ---
 

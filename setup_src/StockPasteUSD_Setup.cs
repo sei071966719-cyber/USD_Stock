@@ -14,7 +14,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Stock Paste USD Setup")]
-[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.0.0")]
 
 namespace StockPasteUSDSetup
 {
@@ -40,10 +40,13 @@ namespace StockPasteUSDSetup
         public SetupForm()
         {
             here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            Text = "Stock Paste USD 3.0.0 セットアップ";
-            Font = new Font("Yu Gothic UI", 9f);
-            ClientSize = new Size(620, 600);
-            MinimumSize = new Size(560, 520);
+            Text = "Stock Paste USD 3.1.0 セットアップ";
+            Font = UiFont(9f);
+            // the window is DPI aware: scale the fixed sizes for 125 % / 150 % / 200 % displays
+            float k = 1f;
+            try { using (var g = CreateGraphics()) k = Math.Max(1f, g.DpiX / 96f); } catch { }
+            ClientSize = new Size((int)(620 * k), (int)(600 * k));
+            MinimumSize = new Size((int)(560 * k), (int)(520 * k));
             StartPosition = FormStartPosition.CenterScreen;
 
             var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(10) };
@@ -107,7 +110,7 @@ namespace StockPasteUSDSetup
             prog.Controls.Add(status, 1, 0);
             root.Controls.Add(prog);
 
-            logBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("MS Gothic", 9f), BackColor = Color.White };
+            logBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = MonoFont(9f), BackColor = Color.White };
             root.Controls.Add(logBox);
 
             Shown += delegate { Start(); };
@@ -132,6 +135,11 @@ namespace StockPasteUSDSetup
             Run("install.ps1", "-List", true, delegate (string output, int code)
             {
                 ParseItems(output);
+                if (code != 0 || output.IndexOf("ITEM|", StringComparison.Ordinal) < 0)
+                {
+                    Log(string.Format("DCC を探せませんでした（終了コード {0}）。", code));
+                    Hint(output);
+                }
                 status.Text = "";
                 SetButtons(true);
                 ActiveControl = installBtn;
@@ -174,6 +182,31 @@ namespace StockPasteUSDSetup
             catch { return false; }
         }
 
+        static bool HasFont(string name)
+        {
+            try { using (var f = new Font(name, 9f)) return string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+
+        static Font UiFont(float size)
+        {
+            // Japanese fonts are not on every Windows (English Windows without the Japanese fonts): fall back to the system font
+            foreach (string n in new[] { "Yu Gothic UI", "Meiryo UI", "MS UI Gothic" }) if (HasFont(n)) return new Font(n, size);
+            return new Font(SystemFonts.MessageBoxFont.FontFamily, size);
+        }
+
+        static Font MonoFont(float size)
+        {
+            foreach (string n in new[] { "MS Gothic", "BIZ UDGothic", "Consolas" }) if (HasFont(n)) return new Font(n, size);
+            return new Font(FontFamily.GenericMonospace, size);
+        }
+
+        static bool PlainPath(string d)
+        {
+            // Maya / 3ds Max start-up scripts can only use ASCII paths without quote characters
+            return Regex.IsMatch(d, @"^[\x20-\x7E]+$") && d.IndexOfAny(new[] { '\'', '"', '`' }) < 0;
+        }
+
         static string Env(string name) { return Environment.GetEnvironmentVariable(name) ?? ""; }
 
         string DefaultDir()
@@ -181,9 +214,14 @@ namespace StockPasteUSDSetup
             // 1) where it is installed now (the Maya module file / Nuke menu line point at it)
             string existing = FindInstalledDir();
             if (existing != null) return existing;
-            // 2) ProgramData (shared by every user), 3) LOCALAPPDATA when ProgramData cannot be written (no admin rights)
-            string pd = Path.Combine(Env("ProgramData"), "StockPasteUSD");
-            if (CanWrite(pd)) return pd;
+            // 2) ProgramData (shared by every user), 3) the Public folder (always ASCII), 4) LOCALAPPDATA
+            //    (the same order as install.ps1; a folder that cannot be written or has non-ASCII letters is skipped)
+            foreach (string b in new[] { Env("ProgramData"), Env("PUBLIC"), Env("LOCALAPPDATA") })
+            {
+                if (b == "") continue;
+                string d = Path.Combine(b, "StockPasteUSD");
+                if (PlainPath(d) && CanWrite(d)) return d;
+            }
             return Path.Combine(Env("LOCALAPPDATA"), "StockPasteUSD");
         }
 
@@ -198,7 +236,7 @@ namespace StockPasteUSDSetup
             var cands = new List<string>();
             try
             {
-                string maya = Path.Combine(Documents(), "maya");
+                string maya = Env("MAYA_APP_DIR") != "" ? Env("MAYA_APP_DIR").Split(';')[0] : Path.Combine(Documents(), "maya");
                 cands.Add(Path.Combine(maya, @"modules\stockPasteUSD.mod"));
                 if (Directory.Exists(maya))
                     foreach (string d in Directory.GetDirectories(maya)) cands.Add(Path.Combine(d, @"modules\stockPasteUSD.mod"));
@@ -218,7 +256,7 @@ namespace StockPasteUSDSetup
                 }
                 catch { }
             }
-            foreach (string b in new[] { Env("ProgramData"), Env("LOCALAPPDATA") })
+            foreach (string b in new[] { Env("ProgramData"), Env("PUBLIC"), Env("LOCALAPPDATA") })
             {
                 if (b == "") continue;
                 string d = Path.Combine(b, "StockPasteUSD");
@@ -273,9 +311,11 @@ namespace StockPasteUSDSetup
             if (Checked().Count == 0) { MessageBox.Show(this, "入れる先を 1 つ以上選んでください。", Text); return; }
             string dir = InstallDir();
             if (dir == "") { MessageBox.Show(this, "本体のフォルダを入れてください。", Text); return; }
-            if (!Regex.IsMatch(dir, @"^[\x20-\x7E]+$") &&
-                MessageBox.Show(this, "本体のフォルダに日本語などが入っています。Maya はこの場所からプラグインを読めないことがあります。\nこのまま続けますか？", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+            if (!PlainPath(dir))
+            {
+                MessageBox.Show(this, "本体のフォルダに日本語・全角文字・' などが入っています。Maya / 3ds Max はこの場所からプラグインを読めません。\n半角英数字だけのフォルダ（例: C:\\Tools）を選んでください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
+            }
             dirBox.Text = dir;
             Log("");
             Log("=== インストール: " + Names());
@@ -347,12 +387,35 @@ namespace StockPasteUSDSetup
                 status.Text = "完了";
                 Log(ok);
             }
+            else if (code == 1)
+            {
+                // install.ps1: done, but some DCC could not be set up
+                bar.Value = bar.Maximum;
+                status.Text = "一部失敗";
+                Log("一部の DCC には入れられませんでした（ERROR の行）。ほかの DCC には入っています。");
+                Hint(logBox.Text);
+                MessageBox.Show(this, "一部の DCC には入れられませんでした。ウィンドウ下のログ（ERROR の行）を確認してください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
             else
             {
                 status.Text = "失敗";
                 Log(string.Format("失敗しました（終了コード {0}）。上のログを確認してください。", code));
+                Hint(logBox.Text);
                 MessageBox.Show(this, "途中で失敗しました。ウィンドウ下のログを確認してください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        void Hint(string text)
+        {
+            // typical reasons on other PCs, explained in Japanese
+            if (Regex.IsMatch(text, "PSSecurityException|not digitally signed|デジタル署名|UnauthorizedAccess.*スクリプト|running scripts is disabled|スクリプトの実行が無効"))
+                Log("  → この PC では PowerShell スクリプトの実行が会社のポリシーなどで禁止されています。管理者に相談するか、README の「手動で入れる」を見てください。");
+            if (Regex.IsMatch(text, "Constrained|ConstrainedLanguage|AppLocker|WDAC"))
+                Log("  → PowerShell が制限モード（AppLocker / WDAC）で動いています。管理者に相談してください。");
+            if (Regex.IsMatch(text, "Controlled folder access|ransomware|Access to the path|アクセスが拒否|denied"))
+                Log("  → Windows セキュリティの「コントロールされたフォルダー アクセス（ランサムウェア対策）」やウイルス対策ソフトが書き込みを止めている可能性があります。powershell.exe を許可するか、一時的にオフにしてもう一度実行してください。");
+            if (Regex.IsMatch(text, "being used by another process|別のプロセスが使用中"))
+                Log("  → ファイルが使用中です。DCC を閉じてからもう一度実行してください。");
         }
 
         void SetButtons(bool on)

@@ -38,24 +38,25 @@ function Remove-IfExists($path, $label) {
 # Maya: module file (shared one, and the per-version ones written when only some versions were selected)
 Write-Step 'maya'
 $mayaWant = @(Get-WantVersions 'maya')
-$mayaDir = Join-Path $docs 'maya'
-$shared = Join-Path $mayaDir 'modules\stockPasteUSD.mod'
-if ($mayaWant -contains '*') {
-    Remove-IfExists $shared 'Maya'
-    Get-ChildItem $mayaDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^20\d\d$' } | ForEach-Object {
-        Remove-IfExists (Join-Path $_.FullName 'modules\stockPasteUSD.mod') 'Maya'
-    }
-} elseif ($mayaWant.Count) {
-    if (Test-Path $shared) {
-        # the shared file loads it in every version: keep it only for the versions that stay
-        foreach ($v in Get-SpuMayaVersions | Where-Object { $mayaWant -notcontains $_ }) {
-            $m2 = Join-Path $mayaDir "$v\modules"
-            New-Item -ItemType Directory -Force -Path $m2 | Out-Null
-            Copy-Item -Force $shared (Join-Path $m2 'stockPasteUSD.mod')
-        }
+foreach ($mayaDir in Get-SpuMayaAppDirs) {
+    $shared = Join-Path $mayaDir 'modules\stockPasteUSD.mod'
+    if ($mayaWant -contains '*') {
         Remove-IfExists $shared 'Maya'
+        Get-ChildItem $mayaDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^20\d\d$' } | ForEach-Object {
+            Remove-IfExists (Join-Path $_.FullName 'modules\stockPasteUSD.mod') 'Maya'
+        }
+    } elseif ($mayaWant.Count) {
+        if (Test-Path $shared) {
+            # the shared file loads it in every version: keep it only for the versions that stay
+            foreach ($v in Get-SpuMayaVersions | Where-Object { $mayaWant -notcontains $_ }) {
+                $m2 = Join-Path $mayaDir "$v\modules"
+                New-Item -ItemType Directory -Force -Path $m2 | Out-Null
+                Copy-Item -Force $shared (Join-Path $m2 'stockPasteUSD.mod')
+            }
+            Remove-IfExists $shared 'Maya'
+        }
+        foreach ($v in $mayaWant) { Remove-IfExists (Join-Path $mayaDir "$v\modules\stockPasteUSD.mod") "Maya $v" }
     }
-    foreach ($v in $mayaWant) { Remove-IfExists (Join-Path $mayaDir "$v\modules\stockPasteUSD.mod") "Maya $v" }
 }
 # 3ds Max: startup script in every profile
 Write-Step 'max'
@@ -71,31 +72,39 @@ $blWant = @(Get-WantVersions 'blender')
 Get-ChildItem (Join-Path $env:APPDATA 'Blender Foundation\Blender') -Directory -ErrorAction SilentlyContinue | Where-Object { $blWant.Count -and (Test-WantVersion $blWant $_.Name) } | ForEach-Object {
     Remove-IfExists (Join-Path $_.FullName 'scripts\addons\stock_paste_usd_addon') 'Blender'
 }
+if ($blWant -contains '*') { foreach ($d in Get-SpuBlenderExtraAddonDirs) { Remove-IfExists (Join-Path $d 'stock_paste_usd_addon') 'Blender' } }
 # Houdini: package file
 Write-Step 'houdini'
 $houWant = @(Get-WantVersions 'houdini')
-Get-ChildItem $docs -Directory -Filter 'houdini*' -ErrorAction SilentlyContinue | Where-Object { $houWant.Count -and (Test-WantVersion $houWant $_.Name) } | ForEach-Object {
-    Remove-IfExists (Join-Path $_.FullName 'packages\stock_paste_usd.json') 'Houdini'
+$houDirs = @()
+foreach ($b in Get-SpuHoudiniBases) { $houDirs += @(Get-ChildItem $b -Directory -Filter 'houdini*' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^houdini(\d+\.\d+)$' } | ForEach-Object { $_.FullName }) }
+if ($env:HOUDINI_USER_PREF_DIR) { foreach ($v in Get-SpuHoudiniVersions) { $houDirs += $env:HOUDINI_USER_PREF_DIR.Replace('__HVER__', $v) } }
+foreach ($d in $houDirs | Select-Object -Unique) {
+    $hv = ''
+    if ((Split-Path -Leaf $d) -match '(\d+\.\d+)') { $hv = $Matches[1] }
+    if ($houWant.Count -and (($houWant -contains '*') -or ($houWant -contains $hv))) { Remove-IfExists (Join-Path $d 'packages\stock_paste_usd.json') 'Houdini' }
 }
 # Nuke: the one line in ~/.nuke/menu.py
 Write-Step 'nuke'
-$menu = Join-Path $env:USERPROFILE '.nuke\menu.py'
-if ((Test-Want 'nuke') -and (Test-Path $menu)) {
-    $lines = [IO.File]::ReadAllLines($menu)
-    $keep = @($lines | Where-Object { $_ -notmatch '# Stock Paste USD' })
-    if ($keep.Count -ne $lines.Count) {
-        # also drop the empty lines the installer added before its line
-        $n = $keep.Count
-        while ($n -gt 0 -and -not $keep[$n - 1].Trim()) { $n-- }
-        $keep = @($keep | Select-Object -First $n)
-        [IO.File]::WriteAllText($menu, (($keep -join "`r`n") + "`r`n"), $utf8)
-        Write-Host "Nuke            : removed the line from $menu"
+foreach ($nd in Get-SpuNukeDirs) {
+    $menu = Join-Path $nd 'menu.py'
+    if ((Test-Want 'nuke') -and (Test-Path $menu)) {
+        $lines = [IO.File]::ReadAllLines($menu)
+        $keep = @($lines | Where-Object { $_ -notmatch '# Stock Paste USD' })
+        if ($keep.Count -ne $lines.Count) {
+            # also drop the empty lines the installer added before its line
+            $n = $keep.Count
+            while ($n -gt 0 -and -not $keep[$n - 1].Trim()) { $n-- }
+            $keep = @($keep | Select-Object -First $n)
+            [IO.File]::WriteAllText($menu, (($keep -join "`r`n") + "`r`n"), $utf8)
+            Write-Host "Nuke            : removed the line from $menu"
+        }
     }
 }
 # Substance 3D Painter: startup script
 Write-Step 'painter'
 if (Test-Want 'painter') {
-    Remove-IfExists (Join-Path $docs 'Adobe\Adobe Substance 3D Painter\python\startup\stock_paste_usd_painter.py') 'Painter'
+    foreach ($d in Get-SpuPainterPythonDirs) { Remove-IfExists (Join-Path $d 'startup\stock_paste_usd_painter.py') 'Painter' }
 }
 # Unreal: UE_PYTHONPATH entry
 Write-Step 'unreal'
@@ -118,14 +127,16 @@ if ($KeepFiles) {
     Write-Host "Program files   : kept"
 } else {
     $homes = @()
-    foreach ($base in @($env:ProgramData, $env:LOCALAPPDATA)) { if ($base) { $homes += (Join-Path $base 'StockPasteUSD') } }
+    $homes += @(Get-SpuHomeCandidates)
     if ($InstallDir) {
         $d = $InstallDir.Trim().Trim('"').TrimEnd('\', '/')
         if (-not (Test-SpuSafeHome $d)) { $d = Join-Path $d 'StockPasteUSD' }   # same rule as install.ps1
         if ((Test-SpuSafeHome $d) -and (Test-Path (Join-Path $d 'stock_paste_usd'))) { $homes += $d }
         else { Write-Host "Program files   : not removed (not a Stock Paste USD folder): $d" }
     }
-    foreach ($h in $homes | Select-Object -Unique) { Remove-IfExists $h 'Program files' }
+    foreach ($h in $homes | Select-Object -Unique) {
+        if ((Test-SpuSafeHome $h) -and (Test-Path (Join-Path $h 'stock_paste_usd'))) { Remove-IfExists $h 'Program files' }
+    }
 }
 Write-Host ""
 Write-Host "Unity: remove Assets/Editor/StockPasteUSD from each project (and Packages/com.unity.importer.usd.stockpaste if present)."

@@ -4,11 +4,12 @@
 #         2019.4-2022.3: com.unity.formats.usd).
 # Unreal: enables the "USD Importer" and "Python Editor Script Plugin" plug-ins in the .uproject
 #         (a backup is kept) and adds one line to Content/Python/init_unreal.py.
-# -InstallDir "D:\Tools\StockPasteUSD": the program files folder chosen at install time (default: ProgramData / LOCALAPPDATA)
+# -InstallDir "D:\Tools\StockPasteUSD": the program files folder chosen at install time (default: ProgramData / Public / LOCALAPPDATA)
 [CmdletBinding(PositionalBinding = $false)]
 param([string]$InstallDir = '', [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Projects)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here 'spu_common.ps1')
 $utf8 = New-Object Text.UTF8Encoding($false)
 
 # Program files: use the installed copy if install.bat was already run, otherwise install now.
@@ -18,13 +19,14 @@ if ($InstallDir) {
     if ((Split-Path -Leaf $d) -ne 'StockPasteUSD') { $d = Join-Path $d 'StockPasteUSD' }
     $homes += $d
 }
-$homes += (Join-Path $env:ProgramData 'StockPasteUSD'), (Join-Path $env:LOCALAPPDATA 'StockPasteUSD')
+$homes += @(Get-SpuHomeCandidates)
 $spHome = $null
 foreach ($h in $homes) { if (Test-Path (Join-Path $h 'stock_paste_usd')) { $spHome = $h; break } }
 if (-not $spHome) {
     Write-Host "Stock Paste USD is not installed yet - running install.ps1 first..."
     if ($InstallDir) { & (Join-Path $here 'install.ps1') -InstallDir $InstallDir } else { & (Join-Path $here 'install.ps1') }
     foreach ($h in $homes) { if (Test-Path (Join-Path $h 'stock_paste_usd')) { $spHome = $h; break } }
+    if (-not $spHome) { Write-Host "ERROR: the program files could not be installed (see the lines above)."; exit 2 }
 }
 $spFwd = $spHome -replace '\\', '/'
 
