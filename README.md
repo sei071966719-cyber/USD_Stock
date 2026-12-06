@@ -5,7 +5,7 @@
 
 | ツール | 状態 | 作られるマテリアル |
 |---|---|---|
-| Maya 2022 以降 | 対応 | standardSurface / openPBRSurface / aiStandardSurface + file ノード |
+| Maya 2026 以降 | 対応（2025 以前は動きません） | standardSurface / openPBRSurface / aiStandardSurface + file ノード |
 | 3ds Max 2025 以降 | 対応 | Arnold が有効なら ai_standard_surface、それ以外は Physical / OpenPBR Material。テクスチャは Bitmap（UDIM なら MultiTile、UDIM でなければ通常の Bitmap） |
 | Blender 4.0 以降 | 対応 | Principled BSDF + Image Texture（ラフネスで組む。半透明・発光にも対応） |
 | Houdini 20 以降 | ペースト対応（ストックは Indie / Core / FX が必要。Apprentice は USD を書き出せないため） | MaterialX Standard Surface + mtlximage（/obj の Geometry 内） |
@@ -78,7 +78,8 @@
 
 - **OS**: Windows 10 / 11（インストーラーは Windows 専用。macOS / Linux は未対応）
 - **必要なもの**: 各ツール標準の USD 機能（Maya: Maya USD プラグイン / 3ds Max: USD for 3ds Max / Unreal: USD Importer / Unity: 公式 USD パッケージ。Unity 2023.1 以降は `com.unity.importer.usd`、2022.3 以前は `com.unity.formats.usd` を自動で追加）
-- **確認したバージョン**: Maya 2024・2025・2026 / 3ds Max 2026 / Blender 4.2・5.2 / Houdini 21 / Nuke 17 / Substance 3D Painter 12.0 / Unreal Engine 5.7 / Unity 6・2022.3
+- **Maya は 2026 以降に対応**しています（2025 以前では動きません）
+- **確認したバージョン**: Maya 2026 / 3ds Max 2026 / Blender 4.2・5.2 / Houdini 21 / Nuke 17 / Substance 3D Painter 12.0 / Unreal Engine 5.7 / Unity 6・2022.3
 - **Substance 3D Painter** の Python には USD（pxr）が入っていないため、USD の処理は **Blender に付属の Python** を
   裏で起動して行います（Blender 4.x 以降を自動で探します。無い PC では Blender（無料）を入れるか、環境変数
   `STOCK_PASTE_USD_PYTHON` に USD 入りの `python.exe` を指定してください）
@@ -87,12 +88,12 @@
   - ユーザー名やドキュメントフォルダに日本語が含まれていても動くよう、本体は半角のフォルダに置きます
   - Maya USD プラグインが古く、新しいオプションを知らない場合は、そのオプションを外して続行します（Maya の表示言語が日本語でも英語でも同じ）
   - ツールのバージョンで名前が違う項目（Blender のノード入力名、Max の OpenPBR の有無など）は、ある方を自動で使います
-- 上に無いバージョン（Maya 2022・2023、3ds Max 2025、Unreal 5.3〜5.6、Unity 2019.4〜2021.3 など）は未確認です（Unity は 2019.4 以降の API だけを使うように書いています）。動かない場合は `[StockPasteUSD]` で始まるログを添えて報告してください。
+- 上に無いバージョン（3ds Max 2025、Unreal 5.3〜5.6、Unity 2019.4〜2021.3 など）は未確認です（Unity は 2019.4 以降の API だけを使うように書いています）。動かない場合は `[StockPasteUSD]` で始まるログを添えて報告してください。
 
 ## 1. インストール（Windows）
 
 1. zip を好きな場所に**全部**展開し、中の **`StockPasteUSD_Setup.exe` をダブルクリック**します（管理者権限は不要）。
-2. ウィンドウに、この PC で見つかった DCC がバージョンごとに並びます（例: Maya 2025・Maya 2026・3ds Max 2026・Blender 5.2・
+2. ウィンドウに、この PC で見つかった DCC がバージョンごとに並びます（例: Maya 2026・3ds Max 2026・Blender 5.2・
    Houdini 21.0・Nuke 17・Substance 3D Painter・Unreal（UE_PYTHONPATH））。**入れたいものにチェック**を入れます
    （見つからないものは灰色で選べません。「すべて選ぶ / 外す」で一括切り替え）。
 3. **本体のフォルダ**を確認します。既定は `C:\ProgramData\StockPasteUSD`（PC の全ユーザー共通）。書き込めない PC では
