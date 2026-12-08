@@ -1,12 +1,12 @@
-# Stock Paste USD v3.1.0
+# Stock Paste USD v3.2.0
 
 起動中の DCC ツールの間で、**USD** を共通形式にしてモデルをコピー＆ペーストするツールです。
 貼り付け先では、マテリアルを **そのツールの標準ノード** と **正しいカラースペース** で組み直します。
 
 | ツール | 状態 | 作られるマテリアル |
 |---|---|---|
-| Maya 2026 以降 | 対応（2025 以前は動きません） | standardSurface / openPBRSurface / aiStandardSurface + file ノード |
-| 3ds Max 2025 以降 | 対応 | Arnold が有効なら ai_standard_surface、それ以外は Physical / OpenPBR Material。テクスチャは Bitmap（UDIM なら MultiTile、UDIM でなければ通常の Bitmap） |
+| Maya 2026 以降 | 対応（2025 以前は動きません） | standardSurface / openPBRSurface / aiStandardSurface + file ノード。レンダラーが V-Ray なら VRayMtl |
+| 3ds Max 2025 以降 | 対応 | Arnold が有効なら ai_standard_surface、V-Ray なら VRayMtl（未確認）、それ以外は Physical / OpenPBR Material。テクスチャは Bitmap（UDIM なら MultiTile、UDIM でなければ通常の Bitmap） |
 | Blender 4.0 以降 | 対応 | Principled BSDF + Image Texture（ラフネスで組む。半透明・発光にも対応） |
 | Houdini 20 以降 | ペースト対応（ストックは Indie / Core / FX が必要。Apprentice は USD を書き出せないため） | MaterialX Standard Surface + mtlximage（/obj の Geometry 内） |
 | Nuke 14 以降 | 対応 | USD のマテリアル（UsdPreviewSurface）を Nuke がそのまま使用。GeoImport ノードとして読み込み |
@@ -15,6 +15,26 @@
 | Unity 2019.4 以降 | 対応（スキン・ボーン・ウェイト・ブレンドシェイプ付きで、ペーストもストックもできる） | lilToon が入っていれば lilToon（トゥーン用の設定済み）、無ければ URP Lit / HDRP Lit / Standard。テンプレートマテリアルを指定すると、それを複製してテクスチャを差し替え |
 
 ---
+
+## v3.2.0 の変更点（2026/12/09）: V-Ray のマテリアルに対応
+
+- **V-Ray のマテリアルをストックできる**（Maya の VRayMtl・VRayFastSSS2 / 3ds Max の VRayMtl）。これまでは色しか渡せませんでしたが、
+  ほかのマテリアルと同じく、ベースカラー・メタルネス・ラフネス・反射・IOR・屈折（ガラス）・コート・シーン・発光・不透明度・
+  ノーマル / バンプ・ディスプレイスメントを、テクスチャごと他のツール（Max・Blender・Houdini・Unity・Unreal など）に渡します
+  - V-Ray の光沢（グロス）は、Use Roughness がオフなら「1 − グロス」でラフネスに直します（テクスチャは反転して使う）
+  - V-Ray では反射・屈折の色が黒だとオフ。反射の色が黒のままでもラフネス / メタルネスにテクスチャがつながっているもの
+    （Painter のマップをつないだだけの PBR）は、反射ありとして渡します（他のツールでツヤが消えないように）
+  - Fast SSS2（肌）はサブサーフェスの色（無ければ拡散 → 全体の色）をベースカラーにして、反射とノーマルを渡します
+    （他のツールでは SSS 無しの近い見え方になります）
+- **レンダラーが V-Ray のシーンに貼ると VRayMtl で組む**（Maya / 3ds Max）。GGX・フレネルあり・Use Roughness オンで、
+  standard surface と同じ意味になるように入れます（ノーマルマップは接空間のノーマル、DirectX 形式は緑を反転してつなぐ）。
+  レンダラーが Arnold などのときは今までどおり（Maya: aiStandardSurface / Max: Arnold かフィジカルマテリアル）。
+  「マテリアル」の設定で VRayMtl を選ぶこともできます
+- Maya → Maya は今までどおり元のノードのまま戻ります
+- 確認: V-Ray 7 for Maya 2026 で、作った VRayMtl / Fast SSS2 の読み取りと VRayMtl の組み立て 42 項目、V-Ray のキャラクター
+  （VRayMtl 5・Fast SSS2 2）をストックして 3ds Max 2026 に貼り、テクスチャ・ノーマル・ラフネス・メタルネス・屈折が入ることを確認
+- **未確認**: 3ds Max の V-Ray（この PC に V-Ray for 3ds Max が無いため、Max の VRayMtl の読み取りと組み立ては実機で試していません）。
+  V-Ray PLE（学習版）はバッチレンダリングができないため、VRayMtl の見た目はレンダリングで確かめていません
 
 ## v3.1.0 の変更点（2026/12/06）
 
@@ -155,7 +175,7 @@ Maya で「Untrusted Plugin Loading」の警告が出たら **Allow** を押し�
 - **3ds Max に入らない**: 一度も起動していない Max には入りません。Max を 1 回起動して閉じてから、もう一度インストールしてください。
 - **DCC が一覧に出ない**: 一度その DCC を起動して閉じてから、Setup を開き直してください（ユーザーフォルダができると見つかります）。
 - **手動で入れる**（PowerShell が使えない PC）: zip の中身を半角英数字だけのフォルダ（例: `C:\Tools\StockPasteUSD`）に置き、次を自分で作ります。
-  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.1.0 C:/Tools/StockPasteUSD/maya`
+  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.2.0 C:/Tools/StockPasteUSD/maya`
   - Blender: `blender\stock_paste_usd_addon` フォルダを Blender のアドオンとしてインストールし、中の `__init__.py` の `@INSTALL_DIR@` を `C:/Tools/StockPasteUSD` に書き換える
   - Nuke: `%USERPROFILE%\.nuke\menu.py` に `exec(open('C:/Tools/StockPasteUSD/nuke/stock_paste_usd_menu.py', encoding='utf-8').read())  # Stock Paste USD`
 

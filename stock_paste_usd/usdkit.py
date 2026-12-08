@@ -55,6 +55,85 @@ PREVIEW_MAP = {
 _U_RX = re.compile(r"__U([0-9A-F]{4})")
 
 
+# --------------------------------------------------------------------------------------
+# V-Ray（VRayMtl）と共通マテリアルの読み替え。Maya / 3ds Max の両方で使う
+#   V-Ray は「反射 / 屈折 / シーンの色が黒 = オフ」、光沢は Use Roughness がオフならグロス（1 - ラフネス）
+# --------------------------------------------------------------------------------------
+VRAY_GLOSS = ("specular_roughness", "coat_roughness", "sheen_roughness")
+
+
+def _vray_dark(cm, key):
+    P = cm.get(key) or {}
+    if P.get("tex"):
+        return False
+    v = P.get("value")
+    if v is None:
+        return True
+    v = list(v)[:3] if isinstance(v, (list, tuple)) else [v]
+    return max([float(x) for x in v] or [0.0]) <= 1e-6
+
+
+def vray_read_fix(cm, use_roughness, lock_ior, refraction_ior, illum_mult=1.0):
+    """VRayMtl から読んだ値（cm）を standard surface の意味にそろえる"""
+    if not use_roughness:
+        for k in VRAY_GLOSS:
+            P = cm.get(k)
+            if not P:
+                continue
+            if P.get("value") is not None:
+                P["value"] = 1.0 - float(P["value"])
+            if P.get("tex"):
+                P["tex"]["invert"] = not P["tex"].get("invert")
+    if lock_ior and refraction_ior is not None:
+        cm["specular_ior"] = {"value": float(refraction_ior)}
+    # 反射の色が黒でも、ラフネス / メタルネスにテクスチャがあるもの（Painter のマップをつないだだけのもの）は
+    # PBR として作られたものなので反射ありとして渡す（他のツールでツヤが消えないように）
+    pbr = bool((cm.get("specular_roughness") or {}).get("tex") or (cm.get("metalness") or {}).get("tex"))
+    for w, c in (("specular_weight", "specular_color"), ("transmission_weight", "transmission_color"),
+                 ("sheen_weight", "sheen_color")):
+        if not _vray_dark(cm, c):
+            cm.setdefault(w, {"value": 1.0})
+            continue
+        on = (w == "specular_weight" and pbr)
+        cm[w] = {"value": 1.0 if on else 0.0}
+        cm[c] = {"value": [1.0, 1.0, 1.0]}
+    if not _vray_dark(cm, "emission_color"):
+        cm["emission_weight"] = {"value": float(illum_mult if illum_mult is not None else 1.0)}
+    else:
+        cm.pop("emission_color", None)
+        cm["emission_weight"] = {"value": 0.0}
+    op = cm.get("opacity")
+    if op and op.get("tex") and op["tex"].get("ch") not in ("r", "g", "b", "a", "lum"):
+        op["tex"]["ch"] = "r"
+    return cm
+
+
+def vray_prepare(cm):
+    """共通マテリアル → VRayMtl に入れる前の調整（VRayMtl には発光の強さが無いので色に掛ける、など）"""
+    cm = dict(cm)
+    ew = cm.get("emission_weight")
+    ec = cm.get("emission_color")
+    if ec:
+        w = float((ew or {}).get("value", 1.0 if ec.get("tex") else 0.0))
+        if w <= 0:
+            cm.pop("emission_color", None)
+        elif not ec.get("tex"):
+            v = list(ec.get("value") or [0.0, 0.0, 0.0])[:3]
+            cm["emission_color"] = dict(ec, value=[x * w for x in v])
+    # 反射のウェイトが 0 なら反射の色を黒（V-Ray は色で反射のオン / オフを決める）
+    sw = cm.get("specular_weight") or {}
+    if sw.get("value") is not None and float(sw["value"]) <= 0 and not sw.get("tex"):
+        cm["specular_color"] = {"value": [0.0, 0.0, 0.0]}
+    # 屈折・シーン: ウェイト 0 なら色を入れない（V-Ray の既定の黒 = オフのまま）
+    for w, c in (("transmission_weight", "transmission_color"), ("sheen_weight", "sheen_color")):
+        P = cm.get(w) or {}
+        if not P.get("tex") and float(P.get("value", 0.0) or 0.0) <= 0:
+            cm.pop(c, None)
+        elif not cm.get(c):
+            cm[c] = {"value": [1.0, 1.0, 1.0]}       # ウェイトだけあって色が無い: 白
+    return cm
+
+
 def u_encode(s):
     """半角以外の文字を「__U + 16 進 4 桁」（UTF-16 の 1 単位ずつ）にする。Unity 版（StockPasteUsdNames.cs）と同じ形式。
     古い USD（Blender 4.x の書き出し・Unity の USD）でも名前が消えずに残り、u_decode で元に戻せる"""

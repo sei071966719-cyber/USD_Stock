@@ -13,7 +13,7 @@ from . import core, usdkit
 
 NAME = "maya"
 POINT_CACHE = True      # 頂点アニメーションは pxrUsdPointBasedDeformerNode で USD から直接読む（core.prepare_import の point_cache）
-MATERIAL_TARGETS = ["auto", "standardSurface", "openPBRSurface", "aiStandardSurface"]
+MATERIAL_TARGETS = ["auto", "standardSurface", "openPBRSurface", "aiStandardSurface", "VRayMtl"]
 USD_LENS_MM = True      # Maya USD の読み込みは、カメラのレンズの値をステージの単位に関係なく mm として読む
 ASCII_NAMES_ONLY = True  # ノード名に全角を使えない（「set1」などになる）。全角の名前のマテリアルは「__U」の形にして読む（prepare_import）
 MENU = "stockPasteUSDMenu"
@@ -42,11 +42,26 @@ _PREVIEW = {
     "emission_color": "emissiveColor", "opacity": "opacity",
 }
 _LEGACY = {"base_weight": "diffuse", "base_color": "color", "emission_color": "incandescence"}
+# V-Ray の VRayMtl（V-Ray for Maya）。光沢は「Use Roughness」オンならラフネス、オフならグロス（1 - ラフネス）
+_VRAY = {
+    "base_weight": "diffuseColorAmount", "base_color": "color", "diffuse_roughness": "roughnessAmount",
+    "metalness": "metalness", "specular_weight": "reflectionColorAmount", "specular_color": "reflectionColor",
+    "specular_roughness": "reflectionGlossiness", "specular_ior": "fresnelIOR",
+    "transmission_weight": "refractionColorAmount", "transmission_color": "refractionColor",
+    "coat_weight": "coatColorAmount", "coat_color": "coatColor", "coat_roughness": "coatGlossiness",
+    "sheen_weight": "sheenColorAmount", "sheen_color": "sheenColor", "sheen_roughness": "sheenGlossiness",
+    "emission_color": "illumColor", "opacity": "opacityMap",
+}
+_VRAY_SSS = {"base_color": "subsurfaceColor", "specular_color": "reflection", "specular_weight": "reflectionAmount",
+             "specular_roughness": "glossiness", "specular_ior": "ior"}
+_VRAY_TYPES = ("VRayMtl", "VRayFastSSS2")
 TABLES = {
     "standardSurface": (_STD, "standard_surface"), "aiStandardSurface": (_STD, "standard_surface"),
     "openPBRSurface": (_OPBR, "openpbr"), "usdPreviewSurface": (_PREVIEW, "preview"),
     "lambert": (_LEGACY, "legacy"), "blinn": (_LEGACY, "legacy"), "phong": (_LEGACY, "legacy"),
-    "phongE": (_LEGACY, "legacy"),
+    "phongE": (_LEGACY, "legacy"), "VRayMtl": (_VRAY, "standard_surface"),
+    # V-Ray の肌（Fast SSS2）: サブサーフェスの色をベースカラー、反射はそのまま（他のツールでは SSS 無しの近い見え方）
+    "VRayFastSSS2": (_VRAY_SSS, "standard_surface"),
     # Arnold の Flat（ライティングなし）と Toon も、ベースカラーなどを引き継ぐ
     "aiFlat": ({"base_color": "color"}, "flat"),
     "aiToon": ({"base_weight": "base", "base_color": "baseColor", "specular_roughness": "specularRoughness",
@@ -282,6 +297,48 @@ def _extract_normal(shader, attr, cm):
             cm[k]["tex"]["cs"] = "raw"
 
 
+def _vray_extract_fix(shader, cm):
+    """VRayMtl の値を standard surface の意味にそろえる（共通の処理は usdkit.vray_read_fix）"""
+    g = lambda a, d=None: cmds.getAttr(shader + "." + a) if cmds.attributeQuery(a, node=shader, exists=True) else d
+    if cmds.nodeType(shader) == "VRayFastSSS2":
+        # 色は「サブサーフェス → 拡散 → 全体」のうちテクスチャがつながっているものを使う
+        if not (cm.get("base_color") or {}).get("tex"):
+            for a in ("diffuseTex", "overallTex"):
+                T = _trace(shader + "." + a)
+                if T:
+                    cm["base_color"] = {"value": [1.0, 1.0, 1.0], "tex": T}
+                    break
+        usdkit.vray_read_fix(cm, False, False, None)
+        return
+    usdkit.vray_read_fix(cm, bool(g("useRoughness", False)), bool(g("lockFresnelIORToRefractionIOR", True)),
+                         g("refractionIOR", None))
+
+
+def _vray_extract_bump(shader, cm):
+    """VRayMtl の bumpMap（バンプ / 接空間ノーマル）"""
+    T = _trace(shader + ".bumpMap") or _trace(shader + ".bumpMapR")     # R / G / B を別々につないだもの
+    if not T:
+        return
+    kind = cmds.getAttr(shader + ".bumpMapType")
+    mult = float(cmds.getAttr(shader + ".bumpMult"))
+    # 緑だけ反転したつなぎ方（DirectX 形式のノーマル）: bumpMapG の手前に reverse / aiComplement がある
+    gsrc = cmds.listConnections(shader + ".bumpMapG", s=True, d=False) or []
+    flip = bool(gsrc) and cmds.nodeType(gsrc[0]) in _INVERTERS
+    if kind == 0:
+        T["ch"], T["cs"] = "r", "raw"
+        cm["bump"] = {"tex": T, "depth": mult}
+    elif kind == 1:
+        T["ch"], T["cs"] = "rgb", "raw"
+        cm["normal"] = {"tex": T, "strength": mult, "flip_y": flip}
+
+
+def _vray_active():
+    try:
+        return cmds.getAttr("defaultRenderGlobals.currentRenderer") == "vray" and "VRayMtl" in _node_types()
+    except Exception:
+        return False
+
+
 def extract_material(shader, sg=None):
     cm = _extract_standard(shader, sg)
     try:
@@ -352,12 +409,16 @@ def _extract_standard(shader, sg=None):
             cm["opacity"] = {"value": 1.0 - float(tr[0])}
         except Exception:
             pass
+    if nt in _VRAY_TYPES:
+        _vray_extract_fix(shader, cm)
     if model in ("legacy", "preview"):
         e = (cm.get("emission_color") or {})
         if e.get("tex") or any(c > 0 for c in (e.get("value") or [0])):
             cm["emission_weight"] = {"value": 1.0}
     nattr = "normal" if nt == "usdPreviewSurface" else "normalCamera"
-    if cmds.attributeQuery(nattr, node=shader, exists=True):
+    if nt in _VRAY_TYPES:
+        _vray_extract_bump(shader, cm)
+    elif cmds.attributeQuery(nattr, node=shader, exists=True):
         _extract_normal(shader, nattr, cm)
     if sg:
         d = cmds.listConnections(sg + ".displacementShader", s=True, d=False) or []
@@ -1046,7 +1107,17 @@ class _Builder(object):
 
     def build(self, cm, target, sg=None):
         table = TABLES[target][0]
+        if target == "VRayMtl":
+            cm = usdkit.vray_prepare(cm)
         sh = cmds.shadingNode(target, asShader=True, name=core.sanitize(cm.get("name") or "material"))
+        if target == "VRayMtl":
+            # GGX・フレネルあり・光沢はラフネスで入れる（standard surface と同じ意味）。反射の色は既定が黒なので白にしておく
+            for a, v in (("brdfType", 3), ("useRoughness", 1), ("useFresnel", 1), ("lockFresnelIORToRefractionIOR", 0)):
+                try:
+                    cmds.setAttr(sh + "." + a, v)
+                except Exception:
+                    pass
+            cmds.setAttr(sh + ".reflectionColor", 1, 1, 1, type="double3")
         for key, attr in table.items():
             P = cm.get(key)
             if not P or not cmds.attributeQuery(attr, node=sh, exists=True):
@@ -1090,6 +1161,9 @@ class _Builder(object):
                 cmds.connectAttr(f + "." + one, plug, force=True)
         for f in self.lum_files - self.alpha_files:
             cmds.setAttr(f + ".alphaIsLuminance", 1)
+        if target == "VRayMtl":
+            self._vray_finish(cm, sh, sg)
+            return sh
         n = cm.get("normal")
         if n and n.get("tex") and cmds.attributeQuery("normalCamera", node=sh, exists=True):
             f = self.file_node(dict(n["tex"], cs="raw"), data=True)
@@ -1126,13 +1200,71 @@ class _Builder(object):
         return sh
 
 
+    def _vray_finish(self, cm, sh, sg):
+        """VRayMtl だけの設定: 屈折の IOR・ラフネス、バンプ / ノーマル（bumpMap）、ディスプレイスメント"""
+        ior = (cm.get("specular_ior") or {}).get("value")
+        if ior is not None:
+            cmds.setAttr(sh + ".refractionIOR", float(ior))
+        tw = float((cm.get("transmission_weight") or {}).get("value", 0.0) or 0.0)
+        if tw > 0:
+            # 屈折のラフネスは反射と同じ（standard surface と同じ考え方）。色が無ければ白
+            if not (cm.get("transmission_color") or {}).get("value") and not (cm.get("transmission_color") or {}).get("tex"):
+                cmds.setAttr(sh + ".refractionColor", 1, 1, 1, type="double3")
+            src = cmds.listConnections(sh + ".reflectionGlossiness", s=True, d=False, plugs=True) or []
+            if src:
+                cmds.connectAttr(src[0], sh + ".refractionGlossiness", force=True)
+            else:
+                cmds.setAttr(sh + ".refractionGlossiness", cmds.getAttr(sh + ".reflectionGlossiness"))
+        if _needs_cutout(cm) and (cm.get("opacity") or {}).get("tex"):
+            try:
+                cmds.setAttr(sh + ".opacityMode", 1)      # 切り抜きのテクスチャはクリップ（ノイズが出ない）
+            except Exception:
+                pass
+        n = cm.get("normal")
+        b = cm.get("bump")
+        if n and n.get("tex"):
+            f = self.file_node(dict(n["tex"], cs="raw"), data=True)
+            cmds.setAttr(sh + ".bumpMapType", 1)
+            cmds.setAttr(sh + ".bumpMult", float(n.get("strength", 1.0)))
+            if n.get("flip_y"):
+                # DirectX 形式: 緑だけ反転してつなぐ
+                r = cmds.shadingNode("reverse", asUtility=True)
+                cmds.connectAttr(f + ".outColor", r + ".input", force=True)
+                cmds.connectAttr(f + ".outColorR", sh + ".bumpMapR", force=True)
+                cmds.connectAttr(r + ".outputY", sh + ".bumpMapG", force=True)
+                cmds.connectAttr(f + ".outColorB", sh + ".bumpMapB", force=True)
+            else:
+                cmds.connectAttr(f + ".outColor", sh + ".bumpMap", force=True)
+        elif b and b.get("tex"):
+            f = self.file_node(dict(b["tex"], cs="raw"), data=True)
+            cmds.setAttr(sh + ".bumpMapType", 0)
+            cmds.setAttr(sh + ".bumpMult", float(b.get("depth", 1.0)))
+            cmds.connectAttr(f + ".outColor", sh + ".bumpMap", force=True)
+        d = cm.get("displacement")
+        if sg and d and d.get("tex"):
+            f = self.file_node(dict(d["tex"], cs="raw"), data=True)
+            cmds.setAttr(f + ".alphaIsLuminance", 1)
+            ds = cmds.shadingNode("displacementShader", asShader=True)
+            cmds.connectAttr(f + ".outAlpha", ds + ".displacement", force=True)
+            try:
+                cmds.setAttr(ds + ".scale", float(d.get("scale", 1.0)))
+            except Exception:
+                pass
+            cmds.connectAttr(ds + ".displacement", sg + ".displacementShader", force=True)
+
+
 def _target_for(cm, pref):
     exists = lambda t: t in _node_types()
     if pref and pref != "auto" and pref in TABLES and exists(pref):
         return pref
+    # レンダラーが V-Ray なら VRayMtl で組む（V-Ray から来たマテリアルも、V-Ray が読み込まれていれば VRayMtl に戻す）
+    if _vray_active():
+        return "VRayMtl"
     src = cm.get("source_type")
     if src in ("standardSurface", "openPBRSurface", "aiStandardSurface", "aiFlat", "aiToon") and exists(src):
         return src
+    if src in ("VRayMtl", "VRayMtl_vray") and exists("VRayMtl"):
+        return "VRayMtl"
     if cm.get("model") == "openpbr" and exists("openPBRSurface"):
         return "openPBRSurface"
     # Maya の現場の標準は Arnold の aiStandardSurface（MtoA が読み込まれていれば）。無ければ Maya 標準の standardSurface

@@ -14,7 +14,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Stock Paste USD Setup")]
-[assembly: System.Reflection.AssemblyVersion("3.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.2.0.0")]
 
 namespace StockPasteUSDSetup
 {
@@ -40,7 +40,7 @@ namespace StockPasteUSDSetup
         public SetupForm()
         {
             here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            Text = "Stock Paste USD 3.1.0 セットアップ";
+            Text = "Stock Paste USD 3.2.0 セットアップ";
             Font = UiFont(9f);
             // the window is DPI aware: scale the fixed sizes for 125 % / 150 % / 200 % displays
             float k = 1f;

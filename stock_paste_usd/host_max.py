@@ -12,7 +12,7 @@ from pymxs import runtime as rt
 from . import core, usdkit
 
 NAME = "max"
-MATERIAL_TARGETS = ["auto", "ai_standard_surface", "PhysicalMaterial", "OpenPBR_Material"]
+MATERIAL_TARGETS = ["auto", "ai_standard_surface", "PhysicalMaterial", "OpenPBR_Material", "VRayMtl"]
 # UDIM の読み込み方: single = 1 ノード（ai_image / OSL など） / multitile = タイルごとの Bitmap（ビューポートに表示される）
 UDIM_MODES = [("single", "UDIM: 1枚"), ("multitile", "UDIM: タイル別")]
 
@@ -56,8 +56,22 @@ _AISS = {
     "emission_weight": ("emission", "emission_shader"), "emission_color": ("emission_color", "emission_color_shader"),
     "opacity": (None, "opacity_shader"),
 }
+# V-Ray の VRayMtl（V-Ray for 3ds Max）。光沢は brdf_useRoughness がオンならラフネス、オフならグロス
+_VRAY = {
+    "base_color": ("diffuse", "texmap_diffuse"), "diffuse_roughness": ("diffuse_roughness", "texmap_roughness"),
+    "metalness": ("reflection_metalness", "texmap_metalness"),
+    "specular_color": ("reflection", "texmap_reflection"),
+    "specular_roughness": ("reflection_glossiness", "texmap_reflectionGlossiness"),
+    "specular_ior": ("reflection_ior", "texmap_reflectionIOR"),
+    "transmission_color": ("refraction", "texmap_refraction"),
+    "coat_weight": ("coat_amount", "texmap_coat_amount"), "coat_color": ("coat_color", "texmap_coat_color"),
+    "coat_roughness": ("coat_glossiness", "texmap_coat_glossiness"),
+    "sheen_color": ("sheen_color", "texmap_sheen"), "sheen_roughness": ("sheen_glossiness", "texmap_sheen_glossiness"),
+    "emission_color": ("selfIllumination", "texmap_self_illumination"),
+    "opacity": (None, "texmap_opacity"),
+}
 TABLES = {"PhysicalMaterial": (_PHYS, "standard_surface"), "OpenPBR_Material": (_OPBR, "openpbr"),
-          "ai_standard_surface": (_AISS, "standard_surface")}
+          "ai_standard_surface": (_AISS, "standard_surface"), "VRayMtl": (_VRAY, "standard_surface")}
 _LAST_PASTE = []
 
 
@@ -329,6 +343,19 @@ def extract_material(m):
                 P["tex"] = T
         if P:
             cm[key] = P
+    if c == "VRayMtl":
+        usdkit.vray_read_fix(cm, bool(_get(m, "brdf_useRoughness", False)), bool(_get(m, "reflection_lockIOR", True)),
+                             _get(m, "refraction_ior", None), _get(m, "selfIllumination_multiplier", 1.0))
+        bm = _get(m, "texmap_bump")
+        if bm is not None and _get(m, "texmap_bump_on", True):
+            _bump(bm, float(_get(m, "texmap_bump_multiplier", 100.0) or 100.0) / 100.0, cm)
+        dm = _get(m, "texmap_displacement")
+        if dm is not None and _get(m, "texmap_displacement_on", True):
+            T = _trace(dm)
+            if T:
+                T["ch"], T["cs"] = "r", "raw"
+                cm["displacement"] = {"tex": T, "scale": float(_get(m, "texmap_displacement_multiplier", 100.0) or 100.0) / 100.0}
+        return cm
     for mprop, amt in (("geometry_normal_map", None), ("bump_map", "bump_map_amt"), ("normal_shader", None)):
         bm = _get(m, mprop)
         if bm is not None and _get(m, mprop + "_on", True):
@@ -353,8 +380,9 @@ def _bump(bm, amount, cm, force_normal=False):
         amount = float(_get(bm, "bump_height", 1.0) or 1.0)
     if c in ("Normal_Bump", "VRayNormalMap", "ai_normal_map", "RS_Normal_Map") or (force_normal and c != "ai_bump2d"):
         T["ch"] = "rgb"
-        cm["normal"] = {"tex": T, "strength": float(_get(bm, "mult_spin", None) or _get(bm, "strength", 1.0) or 1.0) * amount,
-                        "flip_y": bool(_get(bm, "flipgreen", False) or _get(bm, "invert_y", False))}
+        st = _get(bm, "mult_spin", None) or _get(bm, "normal_map_multiplier", None) or _get(bm, "strength", 1.0) or 1.0
+        cm["normal"] = {"tex": T, "strength": float(st) * amount,
+                        "flip_y": bool(_get(bm, "flipgreen", False) or _get(bm, "flip_green", False) or _get(bm, "invert_y", False))}
     else:
         T["ch"] = "r"
         cm["bump"] = {"tex": T, "depth": amount}
@@ -1038,10 +1066,20 @@ class _Builder(object):
     def build(self, cm, target):
         table = TABLES[target][0]
         self.target = target
+        if target == "VRayMtl":
+            cm = usdkit.vray_prepare(cm)
         m = getattr(rt, target)()
         m.name = mx_str(cm.get("name") or "material")
         if target == "PhysicalMaterial":
             m.roughness_inv = False
+        if target == "VRayMtl":
+            # GGX（Microfacet GTR）・フレネルあり・光沢はラフネスで入れる。反射の色は既定が黒なので白にしておく
+            for prop, v in (("brdf_type", 4), ("brdf_useRoughness", True), ("reflection_fresnel", True),
+                            ("reflection_lockIOR", False), ("reflection", rt.Color(255, 255, 255))):
+                try:
+                    setattr(m, prop, v)
+                except Exception:
+                    pass
         for key, (prop, mprop) in table.items():
             P = cm.get(key)
             if not P:
@@ -1073,6 +1111,9 @@ class _Builder(object):
         if target == "ai_standard_surface":
             self._finish_arnold(m, cm)
             return m
+        if target == "VRayMtl":
+            self._finish_vray(m, cm)
+            return m
         n = cm.get("normal")
         if n and n.get("tex"):
             nb = rt.Normal_Bump()
@@ -1098,6 +1139,54 @@ class _Builder(object):
         return m
 
 
+def _vray_finish(self, m, cm):
+    """VRayMtl だけの設定: 屈折の IOR・ラフネス、バンプ / ノーマル、ディスプレイスメント"""
+    def put(prop, v):
+        try:
+            setattr(m, prop, v)
+            return True
+        except Exception:
+            return False
+    ior = (cm.get("specular_ior") or {}).get("value")
+    if ior is not None:
+        put("refraction_ior", float(ior))
+    if float((cm.get("transmission_weight") or {}).get("value", 0.0) or 0.0) > 0:
+        # 屈折のラフネスは反射と同じ（standard surface と同じ考え方）
+        put("refraction_glossiness", float(_get(m, "reflection_glossiness", 0.0) or 0.0))
+        rm = _get(m, "texmap_reflectionGlossiness")
+        if rm is not None:
+            put("texmap_refractionGlossiness", rm)
+    if (cm.get("emission_color") or {}).get("value") or (cm.get("emission_color") or {}).get("tex"):
+        put("selfIllumination_multiplier", 1.0)
+    n = cm.get("normal")
+    b = cm.get("bump")
+    if n and n.get("tex"):
+        nb = rt.Normal_Bump()
+        nb.normal_map = self.texmap(dict(n["tex"], cs="raw"), data=True)
+        nb.mult_spin = float(n.get("strength", 1.0))
+        nb.flipgreen = bool(n.get("flip_y"))
+        put("texmap_bump", nb)
+        put("texmap_bump_multiplier", 100.0)
+    elif b and b.get("tex"):
+        put("texmap_bump", self.texmap(dict(b["tex"], cs="raw"), data=True))
+        put("texmap_bump_multiplier", float(b.get("depth", 1.0)) * 100.0)
+    d = cm.get("displacement")
+    if d and d.get("tex"):
+        put("texmap_displacement", self.texmap(dict(d["tex"], cs="raw"), data=True))
+        put("texmap_displacement_multiplier", float(d.get("scale", 1.0)) * 100.0)
+    put("showInViewport", True)
+
+
+_Builder._finish_vray = _vray_finish
+
+
+def _vray_active():
+    try:
+        return "v_ray" in str(rt.classOf(rt.renderers.current)).lower() and _get(rt, "VRayMtl") is not None
+    except Exception:
+        return False
+
+
 def _arnold_active():
     try:
         return "arnold" in str(rt.classOf(rt.renderers.current)).lower() and _get(rt, "ai_standard_surface") is not None
@@ -1106,10 +1195,14 @@ def _arnold_active():
 
 
 def _target_for(cm, pref):
-    if pref in TABLES and (pref != "ai_standard_surface" or _get(rt, "ai_standard_surface") is not None):
+    if pref in TABLES and _get(rt, pref) is not None:
         return pref
     if _arnold_active():
         return "ai_standard_surface"        # レンダラーが Arnold なら Arnold のマテリアルで組む
+    if _vray_active():
+        return "VRayMtl"                    # レンダラーが V-Ray なら VRayMtl で組む
+    if cm.get("source_type") == "VRayMtl" and _get(rt, "VRayMtl") is not None:
+        return "VRayMtl"
     if (cm.get("model") == "openpbr" or cm.get("source_type") == "openPBRSurface") and _get(rt, "OpenPBR_Material") is not None:
         return "OpenPBR_Material"
     return "PhysicalMaterial"
@@ -1190,9 +1283,10 @@ def assign_materials(plan, mats, stock):
     built, done = {}, []
     # Painter などのテクスチャは、Max の標準のフィジカルマテリアル（ラフネス モード）で組む
     # （レンダラーが Arnold でもそのまま描ける。一覧の「マテリアル」の設定で Arnold / OpenPBR も選べる）
+    # レンダラーが V-Ray なら VRayMtl で組む
     pref = core.opt("material_target")
     if pref not in TABLES:
-        pref = "PhysicalMaterial"
+        pref = "VRayMtl" if _vray_active() else "PhysicalMaterial"
     with pymxs.undo(True, "StockPasteUSD assign"):
         for t, key in plan:
             cm = mats[key]
