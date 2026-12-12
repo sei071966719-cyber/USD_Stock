@@ -28,7 +28,7 @@ import time
 import traceback
 import uuid
 
-from . import VERSION, usdkit
+from . import VERSION, lights, usdkit
 
 host = None                  # host_*.py モジュール
 POLL_SEC = 1.0
@@ -44,6 +44,7 @@ DEFAULT_OPTS = {
     "materials": True, "thumbnail": True, "format": ".usdc", "animation": True,
     "namespace": False, "accept": True, "material_target": "auto", "bundle_textures": True,
     "max_udim": "single", "rig": True, "include_hidden": False,
+    "rig_bake": "auto",             # Maya: コンストレインなどで動くリグのジョイントを焼き込む（auto / always / never）
     "native_materials": True,       # 同じツールへ戻すときは、元のマテリアル（ノード構成・全設定）をそのまま使う
     "point_cache": True,            # 頂点アニメーションは USD から直接読む（Maya: フレームごとのメッシュを作らないので速い）
     "paste_instances": True,        # ストックでまとめた同じ形のメッシュを、ツールのインスタンス（形の共有）として貼る
@@ -440,6 +441,19 @@ def stock_copy(name=None, **over):
         if info.get("instances"):
             log("同じ形のメッシュをまとめました: %d 個 → 原型 %d 個" % (info["instances"], info.get("prototypes", 0)))
         _remove_quietly(export_path)
+        if o.get("light_specs"):
+            # ライト: ツールの書き出しはライトを書かないので、このツールが UsdLux として書く（IES・HDRI は texcache へ）
+            try:
+                li = lights.write_lights(usd_path, o["light_specs"], texcache_dir(), tmp_dir,
+                                         bundle=bool(o["bundle_textures"]), search_dirs=dirs, fps=o.get("light_fps"),
+                                         src_up=o.get("light_src_up"))
+                info["tex_dirs"] = sorted(set(info.get("tex_dirs") or []) | set(li["tex_dirs"]))
+                log("ライトを書きました: %d 個（ファイル %d）" % (li["lights"], li["files"]))
+                if li["missing"]:
+                    notify("ライトのファイル（IES・HDRI）が %d 個見つかりません: %s" % (
+                        len(li["missing"]), ", ".join(os.path.basename(m) for m in li["missing"][:5])), error=True)
+            except Exception:
+                log("ライトを書けません:\n" + traceback.format_exc())
         for a_, b_ in info.get("relinked", []):
             log("テクスチャの場所を補いました: %s -> %s" % (a_, b_))
         if info.get("missing"):
@@ -476,9 +490,18 @@ def stock_copy(name=None, **over):
             "time": si.get("time") if (bool(o["animation"]) and si["animated"]) else None,
             "kind": "animation" if anim_only else "model",
             "cameras": int(si.get("cameras") or 0), "locators": int(si.get("locators") or 0),
+            "lights": int(si.get("lights") or 0),
             "source": {"app": _host_name(), "label": host.label(), "scene": host.scene_name(),
                        "host": socket.gethostname(), "user": getpass.getuser(), "session": session_id()},
         }
+        if meta["lights"]:
+            # USD のライトを読めないツール（Unity）向けに、ライトを JSON でも置いておく
+            try:
+                _write_json(os.path.join(tmp_dir, "lights.json"), {"version": 1, "up_axis": si["up_axis"],
+                                                                   "meters_per_unit": si["meters_per_unit"],
+                                                                   "lights": lights.lights_json(usd_path)})
+            except Exception:
+                log("lights.json を書けません:\n" + traceback.format_exc())
         if info.get("cms"):
             # USD を読めないツール（Unity）向けに、共通マテリアルを JSON でも置いておく（パスはストックからの相対）
             _write_json(os.path.join(tmp_dir, "materials.json"), {"version": 1, "working_space": "lin_rec709",
@@ -894,10 +917,21 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
                                                point_cache=_point_cache_mode(stock),
                                                lens_mm=bool(getattr(host, "USD_LENS_MM", False)),
                                                ascii_materials=bool(getattr(host, "ASCII_NAMES_ONLY", False)))
+        light_list = []
+        if stock.meta.get("lights"):
+            # ライトは各ツールの USD 読み込みに作らせず、このツールがそのツール（レンダラー）のライトとして作る
+            try:
+                light_list = lights.read_lights(path)
+                if light_list and hasattr(host, "create_lights") and not getattr(host, "NATIVE_USD", False):
+                    lights.strip_file(path)
+            except Exception:
+                log("ライトを読めません:\n" + traceback.format_exc())
+                light_list = []
         t1 = time.time()
         o = {"namespace": stock.name if namespace else None, "animation": bool(stock.meta.get("animation")),
              "material_target": opt("material_target"), "stock": stock,
-             "native_materials": opt("native_materials") is not False, "include": include, "instance_groups": []}
+             "native_materials": opt("native_materials") is not False, "include": include, "instance_groups": [],
+             "lights": light_list if hasattr(host, "create_lights") else []}
         if stock.meta.get("instances", 1) and opt("paste_instances") is not False and hasattr(host, "share_instances"):
             o["instance_groups"] = usdkit.instance_groups(stock.usd_file)
         new = host.import_usd(path, mats, o) or []
@@ -1156,7 +1190,8 @@ def _hot_reload():
         proxy = sys.modules.get(pkg + ".usdproxy")
         if proxy is not None:
             proxy.shutdown()            # 別プロセスの USD 処理も新しいコードで起動し直す
-        for n in (pkg + ".track", pkg + ".usdkit", pkg + ".usdproxy", __name__, h.__name__, pkg + ".ui"):
+        for n in (pkg + ".track", pkg + ".lights", pkg + ".usdkit", pkg + ".usdproxy", __name__, pkg + ".rigbake",
+                  h.__name__, pkg + ".ui"):
             if n in sys.modules:
                 importlib.reload(sys.modules[n])
         if proxy is not None and getattr(h, "USD_PROXY", False):

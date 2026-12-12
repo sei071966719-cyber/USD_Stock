@@ -9,7 +9,7 @@ import time
 
 import maya.cmds as cmds
 
-from . import core, usdkit
+from . import core, rigbake, usdkit
 
 NAME = "maya"
 POINT_CACHE = True      # 頂点アニメーションは pxrUsdPointBasedDeformerNode で USD から直接読む（core.prepare_import の point_cache）
@@ -17,6 +17,7 @@ MATERIAL_TARGETS = ["auto", "standardSurface", "openPBRSurface", "aiStandardSurf
 USD_LENS_MM = True      # Maya USD の読み込みは、カメラのレンズの値をステージの単位に関係なく mm として読む
 ASCII_NAMES_ONLY = True  # ノード名に全角を使えない（「set1」などになる）。全角の名前のマテリアルは「__U」の形にして読む（prepare_import）
 MENU = "stockPasteUSDMenu"
+RIG_BAKE = True         # コンストレイン・IK で動くリグのジョイントを焼き込める（rigbake。UI に「焼込」の選択を出す）
 
 _STD = {
     "base_weight": "base", "base_color": "baseColor", "metalness": "metalness",
@@ -968,10 +969,37 @@ def _fix_root_translate(path, roots, frames):
 
 
 def export_usd(path, o):
+    # アニメーションを書き出すと現在の時間を動かすので、Maya はシーンを「変更あり」にする。
+    # ストックはシーンを変えないので、前に変更がなければ元に戻す
+    was = cmds.file(q=True, modified=True)
+    try:
+        return _export_usd(path, o)
+    finally:
+        if not was:
+            try:
+                cmds.file(modified=False)
+            except Exception:
+                pass
+
+
+def _export_usd(path, o):
     _ensure_usd()
     roots = _roots()
     wrap = None
+    bake = None
     if o.get("rig"):
+        # コンストレイン・IK などで動き、ジョイントのチェーンが分かれたリグは、ジョイントの動きを焼き込んで
+        # 1 つのスケルトンにする（rigbake）。普通のリグは今までどおり Maya USD のスケルトン
+        try:
+            bake = rigbake.plan(roots, o.get("rig_bake") or core.opt("rig_bake") or "auto")
+        except Exception as e:
+            core.log("リグの焼き込みの判定に失敗しました（今までどおり書き出します）: %s" % e)
+            bake = None
+    if bake:
+        core.log(bake["reason"])
+        if len(roots) > 1 or any(cmds.listRelatives(r, shapes=True, type="mesh") for r in roots):
+            wrap = re.sub(r"_+", "_", core.sanitize(o.get("name") or roots[0].split("|")[-1])).strip("_") or "rig"
+    elif o.get("rig"):
         skinned, extra = _skin_roots(roots)
         if skinned:
             roots = roots + extra              # メッシュだけ選んでもスケルトンを一緒に書き出す
@@ -987,24 +1015,36 @@ def export_usd(path, o):
         exportVisibility=True,
         exportInstances=False,               # Maya のインスタンスは普通のメッシュとして書く（同じ形はこのツールがまとめ直す。
                                              # USD のネイティブインスタンスのままだと、マテリアルの割り当てが他ツールで失われる）
-        exportSkels="auto" if o.get("rig") else "none", exportSkin="auto" if o.get("rig") else "none",
-        exportBlendShapes=bool(o.get("rig")),
+        exportSkels="auto" if o.get("rig") and not bake else "none",
+        exportSkin="auto" if o.get("rig") and not bake else "none",
+        exportBlendShapes=bool(o.get("rig")) and not bake,
         staticSingleSample=True,
     )
     # 3D トラッキング: 選択にカメラがあれば書き出す（選んでいないカメラは今までどおり入れない）。
     # カメラ・ロケーターの値は、書き出したあとで Maya のワールド行列から書き直す（_write_track）
     cams = [r for r in roots if _camera_shape(r)]
     locs = _locators_in(roots)
+    # ライト: メッシュライトのメッシュも書き出す（UsdLux の MeshLightAPI を付けるため）
+    light_shapes = []
+    try:
+        for m in _mesh_lights_sources(roots):
+            if m not in roots and not any(m.startswith(r + "|") for r in roots):
+                roots = roots + [m]
+        light_shapes = [s_ for s_, _ in _light_nodes(roots)]
+    except Exception as e:
+        core.log("ライトを調べられません: %s" % e)
     if cams:
         kw["excludeExportTypes"] = ["Lights"]
     if wrap:
         kw.update(rootPrim=wrap, rootPrimType="xform")
     frames = None
-    track_extra = [_camera_shape(c) for c in cams] + _ancestors(cams + locs)
+    track_extra = [_camera_shape(c) for c in cams] + _ancestors(cams + locs) + [s_ for s_ in light_shapes if cmds.nodeType(s_) != "VRayLightMesh"]
     if o.get("animation") and _is_animated(roots, track_extra):
-        kw.update(frameRange=(cmds.playbackOptions(q=True, min=True), cmds.playbackOptions(q=True, max=True)),
-                  eulerFilter=True)
-        frames = kw["frameRange"]
+        frames = (cmds.playbackOptions(q=True, min=True), cmds.playbackOptions(q=True, max=True))
+        if not bake:
+            # 焼き込みのときは Maya USD には静止で書かせる（スキンのメッシュを毎フレームの頂点で書かせないため）。
+            # 動きは rigbake が毎フレームのジョイントの行列として書く
+            kw.update(frameRange=frames, eulerFilter=True)
     if o.get("materials"):
         kw.update(shadingMode="useRegistry", convertMaterialsTo=["UsdPreviewSurface"])
     else:
@@ -1022,7 +1062,9 @@ def export_usd(path, o):
         kw.pop("rootPrim", None)
         kw.pop("rootPrimType", None)
         _call_usd(cmds.mayaUSDExport, kw)
-    if frames:
+    if bake:
+        rigbake.write(path, bake, frames, keep_nodes=list(cams) + list(locs), usd_prims_for=_usd_prims_for)
+    if frames and not bake:
         try:
             n_fix = _fix_root_translate(path, roots, frames)
             if n_fix:
@@ -1031,6 +1073,10 @@ def export_usd(path, o):
             core.log("動く移動の単位の補正をスキップ: %s" % e)
     if cams or locs:
         _write_track(path, cams, locs, frames)
+    if light_shapes:
+        # ライトは Maya USD に書かせず（excludeExportTypes）、ストックの仕上げのあとに UsdLux で書く（core → lights.write_lights）
+        o["light_specs"] = _collect_lights(roots, frames)
+        o["light_fps"] = mel_fps()
     mats = {}
     if o.get("materials"):
         shapes = cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="mesh", noIntermediate=True) or []
@@ -1507,11 +1553,31 @@ def _import_into(tmp, prev, path, mats, o):
             _finish_track(path, tmp)
         except Exception as e:
             core.log("カメラ・ロケーターの仕上げをスキップ: %s" % e)
+        if o.get("lights"):
+            try:
+                create_lights(o["lights"], o, tmp, lambda p_: _node_of_path(p_, tmp))
+            except Exception as e:
+                import traceback
+                core.log("ライトを作れません: %s\n%s" % (e, traceback.format_exc()))
     finally:
         try:
             cmds.namespace(set=prev)
         except Exception:
             cmds.namespace(set=":")
+
+
+def _node_of_path(usd_path, ns):
+    """USD のプリムのパス → 読み込んだ Maya のノード（一時名前空間の中。単位の変換用のグループの下でも、パスの末尾で探す）"""
+    if not usd_path:
+        return None
+    segs = [s for s in str(usd_path).strip("/").split("/") if s]
+    if not segs:
+        return None
+    tail = "|" + "|".join("%s:%s" % (ns, s) for s in segs)
+    for n in cmds.ls("%s:%s" % (ns, segs[-1]), long=True) or []:
+        if n == tail or n.endswith(tail):
+            return n
+    return None
 
 
 def _finish_track(path, ns):
@@ -1598,6 +1664,799 @@ def _fix_names(sg, sh, cm, nat, ns):
             cmds.rename(sh, "%s:%s" % (ns, want))
     except Exception as e:
         core.log("マテリアルの名前を直せません %s: %s" % (sg, e))
+
+
+# --------------------------------------------------------------------------------------
+# ライト（ストック: Maya / Arnold / V-Ray のライト → 共通の形。ペースト: 共通の形 → 今のレンダラーのライト）
+# --------------------------------------------------------------------------------------
+_ARNOLD_LIGHTS = ("aiAreaLight", "aiSkyDomeLight", "aiPhotometricLight", "aiMeshLight")
+_MAYA_LIGHTS = ("pointLight", "spotLight", "directionalLight", "areaLight")
+_VRAY_LIGHTS = ("VRayLightRectShape", "VRayLightSphereShape", "VRayLightDomeShape", "VRayLightIESShape", "VRaySunShape")
+_LIGHT_TYPES = _MAYA_LIGHTS + _ARNOLD_LIGHTS + _VRAY_LIGHTS
+_CM = 0.01                      # Maya の内部単位（cm）→ m
+# Maya の IES ライト（aiPhotometricLight・VRayLightIESShape）は、配光の真下（0 度）がローカルの -Y（実測: calib_maya2）。
+# UsdLux は -Z。ノードの行列 = _IES_PRE · USD の行列（ノードの Y = USD の Z、ノードの Z = USD の -Y）
+_IES_NODES = ("aiPhotometricLight", "VRayLightIESShape")
+_IES_PRE = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+_IES_PRE_INV = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+
+
+def track_mul(a, b):
+    from . import track
+    return track.mul(a, b)
+
+
+def _ga(node, attr, default=None, t=None):
+    try:
+        if not cmds.attributeQuery(attr.split(".")[0], node=node, exists=True):
+            return default
+        v = cmds.getAttr(node + "." + attr, time=t) if t is not None else cmds.getAttr(node + "." + attr)
+        if isinstance(v, list) and v and isinstance(v[0], tuple):
+            v = list(v[0])
+        return v
+    except Exception:
+        return default
+
+
+def _sa(node, attr, *v, **kw):
+    """属性があれば入れる（無いもの・ロックされたものは黙って飛ばす）"""
+    try:
+        if not cmds.attributeQuery(attr.split(".")[0], node=node, exists=True):
+            return False
+        cmds.setAttr(node + "." + attr, *v, **kw)
+        return True
+    except Exception:
+        return False
+
+
+def _chain_of(node):
+    return [x for x in node.split("|") if x]
+
+
+def _world_m(node, t=None):
+    """worldMatrix（行ベクトル形式）→ (行列 メートル・スケールなし, スケール[3])"""
+    m = cmds.getAttr(node + ".worldMatrix[0]", time=t) if t is not None else cmds.getAttr(node + ".worldMatrix[0]")
+    M = [[float(m[i * 4 + j]) for j in range(4)] for i in range(4)]
+    s = [math.sqrt(sum(M[i][j] ** 2 for j in range(3))) for i in range(3)]
+    for i in range(3):
+        for j in range(3):
+            M[i][j] /= (s[i] or 1.0)
+    for j in range(3):
+        M[3][j] *= _CM
+    return M, s
+
+
+def _light_nodes(roots):
+    """書き出すものの中のライト: [(シェイプ, トランスフォーム)]。メッシュライト（aiMeshLight / V-Ray）も"""
+    out = []
+    shapes = cmds.listRelatives(roots, allDescendents=True, fullPath=True) or []
+    shapes += cmds.listRelatives(roots, shapes=True, fullPath=True) or []
+    for s in sorted(set(shapes)):
+        try:
+            if cmds.nodeType(s) in _LIGHT_TYPES and not _ga(s, "intermediateObject", False):
+                out.append((s, cmds.listRelatives(s, parent=True, fullPath=True)[0]))
+        except Exception:
+            pass
+    # V-Ray のメッシュライト（VRayLightMesh はセット: メンバーのメッシュが光る）
+    if "VRayLightMesh" in _node_types():
+        under = set(cmds.ls(cmds.listRelatives(roots, allDescendents=True, fullPath=True, type="mesh") or [], long=True))
+        under |= set(cmds.ls(roots, long=True))
+        for vl in cmds.ls(type="VRayLightMesh") or []:
+            for m in cmds.ls(cmds.sets(vl, q=True) or [], long=True) or []:
+                shp = m if cmds.nodeType(m) == "mesh" else (cmds.listRelatives(m, shapes=True, fullPath=True, type="mesh") or [None])[0]
+                if shp and (shp in under or any(shp.startswith(r + "|") for r in roots)):
+                    out.append((vl, shp))
+    return out
+
+
+def _mesh_lights_sources(roots):
+    """aiMeshLight / VRayLightMesh が使っているメッシュのトランスフォーム（書き出しに足す）"""
+    extra = []
+    for s, x in _light_nodes(roots):
+        nt = cmds.nodeType(s)
+        if nt == "aiMeshLight":
+            src = cmds.listConnections(s + ".inMesh", s=True, d=False, shapes=True) or []
+            if src:
+                p = cmds.listRelatives(src[0], parent=True, fullPath=True)
+                if p:
+                    extra.append(p[0])
+    return extra
+
+
+def _area_world_m2(mesh):
+    try:
+        return float(cmds.polyEvaluate(mesh, worldArea=True)) * _CM * _CM
+    except Exception:
+        return 1.0
+
+
+def _file_upstream(node, attr):
+    """属性につながった file ノードの画像のパス"""
+    src = cmds.listConnections(node + "." + attr, s=True, d=False) or []
+    for n in src:
+        if cmds.nodeType(n) == "file":
+            return (cmds.getAttr(n + ".fileTextureName") or "").replace("\\", "/") or None
+        if cmds.nodeType(n) == "aiImage":
+            return (cmds.getAttr(n + ".filename") or "").replace("\\", "/") or None
+    return None
+
+
+def _dump_light(shape):
+    """元のノードの全設定（既定値と違うもの）と、つながったテクスチャ（Dome の HDRI など）"""
+    nt = cmds.nodeType(shape)
+    attrs = {}
+    dst_connected = set(p.split(".", 1)[1] for p in (cmds.listConnections(shape, s=True, d=False, c=True, p=True) or [])[0::2])
+    for a in cmds.listAttr(shape, write=True, hasData=True) or []:
+        if a in _NATIVE_SKIP_ATTRS or a in dst_connected or a.startswith(_NATIVE_SKIP_PREFIX) or "." in a:
+            continue
+        if a in ("visibility", "intermediateObject", "template", "lodVisibility", "instObjGroups", "renderInfo",
+                 "ghosting", "useObjectColor", "objectColor", "wireColorRGB", "hiddenInOutliner"):
+            continue
+        try:
+            t = cmds.getAttr(shape + "." + a, type=True)
+        except Exception:
+            continue
+        if t not in _NATIVE_TYPES:
+            continue
+        try:
+            v = cmds.getAttr(shape + "." + a)
+        except Exception:
+            continue
+        if isinstance(v, list) and v and isinstance(v[0], tuple):
+            v = list(v[0])
+        if t != "string":
+            # 既定値と同じものは書かない（JSON を小さく）
+            try:
+                dv = cmds.attributeQuery(a, node=shape, listDefault=True)
+                vv = v if isinstance(v, list) else [v]
+                if dv is not None and len(dv) == len(vv) and all(abs(float(x) - float(y)) < 1e-9 for x, y in zip(vv, dv)):
+                    continue
+            except Exception:
+                pass
+        elif not v:
+            continue
+        attrs[a] = [t, v]
+    net, files = None, []
+    for a in ("color", "domeTex", "rectTex", "filterColor"):
+        src = cmds.listConnections(shape + "." + a, s=True, d=False) if cmds.attributeQuery(a, node=shape, exists=True) else None
+        if src:
+            try:
+                net = {"attr": a, "net": _dump_network(src[0])}
+                for f in net["net"].get("files") or []:
+                    files.append({"node": f["node"], "attr": f["attr"], "path": f["path"]})
+            except Exception:
+                net = None
+            break
+    for a in ("aiFilename", "iesFile"):
+        p = _ga(shape, a)
+        if p:
+            files.append({"node": None, "attr": a, "path": str(p).replace("\\", "/")})
+            attrs.pop(a, None)
+    # キーのある属性（強さ・色など）: キーをそのまま保存
+    keys = {}
+    c =cmds.listConnections(shape, s=True, d=False, c=True, p=False) or []
+    for dst, src in zip(c[0::2], c[1::2]):
+        if cmds.objectType(src, isAType="animCurve"):
+            a = dst.split(".", 1)[1]
+            tv = cmds.keyframe(src, q=True, timeChange=True, valueChange=True) or []
+            keys[a] = [[tv[i], tv[i + 1]] for i in range(0, len(tv), 2)]
+    return {"app": "maya", "type": nt, "attrs": attrs, "net": net, "files": files, "keys": keys}
+
+
+def _light_spec(shape, xf, frames):
+    """Maya のライト 1 つ → lights.new_spec"""
+    from . import lights
+    nt = cmds.nodeType(shape)
+    if nt == "VRayLightMesh":
+        mesh = xf                      # メッシュのシェイプ
+        mxf = cmds.listRelatives(mesh, parent=True, fullPath=True)[0]
+        chain, name, node_for_xf = _chain_of(mxf) + ["light"], mxf.split("|")[-1].split(":")[-1], mxf
+    else:
+        chain, name, node_for_xf = _chain_of(xf), xf.split("|")[-1].split(":")[-1], xf
+    anim = bool(frames) and _is_animated([node_for_xf], [shape] + _ancestors([node_for_xf]))
+    ts = [float(f) for f in range(int(math.floor(frames[0])), int(math.ceil(frames[1])) + 1)] if anim else [None]
+    sp = lights.new_spec(name, chain, "rect", source=nt)
+    renderer_exp = "aiExposure"
+    samples = []
+    for t in ts:
+        M, s = _world_m(node_for_xf, t)
+        g = lambda a, d=None: _ga(shape, a, d, t)
+        q, col = 1.0, list(g("color", [1.0, 1.0, 1.0]) or [1.0, 1.0, 1.0])
+        if nt in ("pointLight", "spotLight"):
+            r = float(g("aiRadius", 0.0) or 0.0) * _CM * (s[0] + s[1] + s[2]) / 3.0
+            sp.update(type="sphere", point=r <= 0.0, radius=r)
+            q = lights.arnold_to_q("point" if r <= 0 else "sphere", g("intensity", 1.0), g("aiExposure", 0.0),
+                                   bool(g("aiNormalize", True)), _CM, radius_m=r)
+            if nt == "spotLight":
+                sp["spot"] = lights.spot_from_maya(float(g("coneAngle", 40.0)), float(g("penumbraAngle", 0.0)))
+            sp["exposure"] = float(g("aiExposure", 0.0))
+        elif nt == "directionalLight":
+            sp.update(type="distant", angle=float(g("aiAngle", 0.0) or 0.0))
+            q = float(g("intensity", 1.0)) * 2.0 ** float(g("aiExposure", 0.0))
+            sp["exposure"] = float(g("aiExposure", 0.0))
+        elif nt in ("areaLight", "aiAreaLight"):
+            tr = g("aiTranslator", "quad") if nt == "aiAreaLight" else "quad"
+            ex = float(g("exposure" if nt == "aiAreaLight" else "aiExposure", 0.0) or 0.0)
+            norm = bool(g("normalize" if nt == "aiAreaLight" else "aiNormalize", True))
+            if tr == "disk":
+                r = (s[0] + s[1]) / 2.0 * _CM
+                sp.update(type="disk", radius=r)
+                a = math.pi * r * r
+                q = lights.arnold_to_q("disk", g("intensity", 1.0), ex, norm, _CM, size_area_m2=a)
+            elif tr == "cylinder":
+                r, ln = (s[0] + s[2]) / 2.0 * _CM, 2.0 * s[1] * _CM
+                sp.update(type="cylinder", radius=r, length=ln)
+                # Arnold の円柱はローカルの Y が軸、UsdLux は X: ローカルの軸を入れ替える（X' = Y, Y' = -X）
+                M = [M[1][:], [-v for v in M[0]], M[2][:], M[3][:]]
+                M[1][3] = 0.0
+                q = lights.arnold_to_q("cylinder", g("intensity", 1.0), ex, norm, _CM, size_area_m2=2 * math.pi * r * ln)
+            else:
+                w, h = 2.0 * s[0] * _CM, 2.0 * s[1] * _CM
+                sp.update(type="rect", width=w, height=h)
+                q = lights.arnold_to_q("rect", g("intensity", 1.0), ex, norm, _CM, size_area_m2=w * h)
+            sp["exposure"] = ex
+            sp["camera"] = float(g("aiCamera", 0.0) or 0.0) > 0.0
+        elif nt == "aiSkyDomeLight":
+            sp.update(type="dome", texture=_file_upstream(shape, "color"))
+            q = float(g("intensity", 1.0)) * 2.0 ** float(g("aiExposure", 0.0))
+            sp["exposure"] = float(g("aiExposure", 0.0))
+            sp["camera"] = float(g("camera", 1.0) or 0.0) > 0.0
+            if sp["texture"]:
+                col = [1.0, 1.0, 1.0]
+            if int(g("format", 2) or 2) != 2:
+                core.log("Dome %s: latlong 以外の形式は latlong として渡します" % name)
+        elif nt == "aiPhotometricLight":
+            f = g("aiFilename", "") or ""
+            r = float(g("aiRadius", 0.0) or 0.0) * _CM
+            sp.update(type="sphere", point=True, radius=0.0, ies={"file": f, "radius": r})
+            pk = lights.ies_peak(f)
+            q = lights.arnold_to_q("ies", g("intensity", 1.0), g("exposure", 0.0), True, _CM, ies_peak_cd=pk)
+            sp["exposure"] = float(g("exposure", 0.0) or 0.0)
+        elif nt == "aiMeshLight":
+            src = cmds.listConnections(shape + ".inMesh", s=True, d=False, shapes=True) or []
+            mesh = cmds.ls(src[0], long=True)[0] if src else None
+            mxf = cmds.listRelatives(mesh, parent=True, fullPath=True)[0] if mesh else xf
+            sp.update(type="mesh", mesh_chain=_chain_of(mxf), mesh_visible=bool(g("showOriginalMesh", False)))
+            a = _area_world_m2(mesh) if mesh else 1.0
+            q = lights.arnold_to_q("mesh", g("intensity", 1.0), g("aiExposure", 0.0), bool(g("aiNormalize", True)), _CM,
+                                   size_area_m2=a)
+            sp["exposure"] = float(g("aiExposure", 0.0) or 0.0)
+            sp["camera"] = bool(g("lightVisible", False))
+        elif nt == "VRayLightRectShape":
+            u, v = float(g("uSize", 1.0)) * s[0] * _CM, float(g("vSize", 1.0)) * s[1] * _CM
+            if int(g("shapeType", 0) or 0) == 1:
+                sp.update(type="disk", radius=u)
+                a = math.pi * u * u
+            else:
+                sp.update(type="rect", width=2 * u, height=2 * v)
+                a = 4 * u * v
+            sp["two_sided"] = bool(g("doubleSided", False))
+            q = lights.vray_to_q(g("units", 0), g("intensityMult", 1.0), a, sp["two_sided"])
+            sp["camera"] = not bool(g("invisible", False))
+            tex = _file_upstream(shape, "rectTex") if g("useRectTex", False) else None
+            if tex:
+                sp["texture"] = tex
+        elif nt == "VRayLightSphereShape":
+            r = float(g("radius", 1.0)) * (s[0] + s[1] + s[2]) / 3.0 * _CM
+            sp.update(type="sphere", radius=r, point=r <= 0)
+            q = lights.vray_to_q(g("units", 0), g("intensityMult", 1.0), 4 * math.pi * r * r)
+            sp["camera"] = not bool(g("invisible", False))
+        elif nt == "VRayLightDomeShape":
+            sp.update(type="dome", texture=_file_upstream(shape, "domeTex") if g("useDomeTex", False) else None)
+            q = float(g("intensityMult", 1.0))
+            sp["camera"] = not bool(g("invisible", False))
+            if sp["texture"]:
+                col = [1.0, 1.0, 1.0]
+        elif nt == "VRayLightIESShape":
+            f = _ga(shape, "iesFile", "") or ""
+            sp.update(type="sphere", point=True, radius=0.0, ies={"file": f})
+            pk = lights.ies_peak(f) or lights.K_LM
+            q = float(g("intensityMult", 1.0)) * pk / lights.K_LM
+        elif nt == "VRaySunShape":
+            sp.update(type="distant", sun=True, angle=0.53 * float(g("sizeMultiplier", 1.0) or 1.0))
+            q = float(g("intensityMult", 1.0)) * lights.SUN_E
+            sp["camera"] = not bool(g("invisible", False))
+        elif nt == "VRayLightMesh":
+            sp.update(type="mesh", mesh_chain=_chain_of(cmds.listRelatives(xf, parent=True, fullPath=True)[0]))
+            sp["two_sided"] = bool(g("doubleSided", False))
+            q = lights.vray_to_q(g("units", 0), g("intensityMult", 1.0), _area_world_m2(xf), sp["two_sided"])
+            sp["camera"] = not bool(g("invisible", False))
+        # 色温度
+        if nt.startswith("VRay"):
+            if int(g("colorMode", 0) or 0) == 1:
+                sp["temperature"] = float(g("temperature", 6500.0))
+        elif bool(g("aiUseColorTemperature", False)):
+            sp["temperature"] = float(g("aiColorTemperature", 6500.0))
+            q *= lights.arnold_temp_factor(sp["temperature"])      # Arnold（最大 = 1）→ UsdLux（輝度 = 1）
+        if nt in _IES_NODES:
+            M = track_mul(_IES_PRE_INV, M)
+        samples.append({"t": t, "world": M, "q": float(q), "color": [float(c) for c in col[:3]]})
+    g = lambda a, d=None: _ga(shape, a, d)
+    if nt.startswith("VRay"):
+        sp["shadow"] = bool(g("shadows", True))
+        sp["diffuse"] = 1.0 if g("affectDiffuse", True) else 0.0
+        sp["specular"] = 1.0 if g("affectSpecular", True) else 0.0
+    else:
+        sp["shadow"] = bool(g("aiCastShadows", True))
+        sp["diffuse"] = float(g("aiDiffuse", 1.0)) * (1.0 if g("emitDiffuse", True) else 0.0)
+        sp["specular"] = float(g("aiSpecular", 1.0)) * (1.0 if g("emitSpecular", True) else 0.0)
+    if sp["type"] in ("sphere", "distant") and "camera" not in ("aiCamera",):
+        if nt in _MAYA_LIGHTS or nt in ("aiPhotometricLight", "VRayLightIESShape"):
+            sp["camera"] = False
+    sp["samples"] = samples
+    sp["q"], sp["color"] = samples[0]["q"], samples[0]["color"]
+    if nt != "VRayLightMesh":
+        try:
+            sp["native"] = _dump_light(shape)
+        except Exception as e:
+            core.log("ライトの元の設定を保存できません %s: %s" % (shape, e))
+    if sp.get("ies") and not os.path.isfile(sp["ies"]["file"] or ""):
+        core.log("IES ファイルが見つかりません %s: %s" % (name, sp["ies"]["file"]))
+    return sp
+
+
+def _collect_lights(roots, frames):
+    specs = []
+    for shape, xf in _light_nodes(roots):
+        try:
+            specs.append(_light_spec(shape, xf, frames))
+        except Exception as e:
+            import traceback
+            core.log("ライトを読み取れません %s: %s\n%s" % (shape, e, traceback.format_exc()))
+    return specs
+
+
+# ---- 貼り付け ----
+def _light_target():
+    """今のレンダラーに合わせたライトの種類: 'vray' / 'arnold' / 'maya'"""
+    r = (cmds.getAttr("defaultRenderGlobals.currentRenderer") or "").lower()
+    types = _node_types()
+    if r == "vray" and "VRayLightRectShape" in types:
+        return "vray"
+    if "aiAreaLight" not in types:
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+            types = frozenset(cmds.allNodeTypes() or [])
+            _NODE_TYPES["t"] = 0.0
+        except Exception:
+            pass
+    if r in ("arnold", "") or "aiAreaLight" in types:
+        return "arnold" if "aiAreaLight" in types else "maya"
+    return "maya"
+
+
+def _new_light(node_type, name, parent):
+    """ライトを作る → (トランスフォーム, シェイプ)"""
+    if node_type == "aiMeshLight":
+        raise ValueError("mesh")
+    n = cmds.shadingNode(node_type, asLight=True, name=name)
+    if cmds.objectType(n, isAType="shape"):
+        x = cmds.listRelatives(n, parent=True, fullPath=True)[0]
+        s = cmds.ls(n, long=True)[0]
+    else:
+        x = cmds.ls(n, long=True)[0]
+        s = (cmds.listRelatives(x, shapes=True, fullPath=True) or [x])[0]
+    if x != s:
+        x = cmds.ls(cmds.rename(x, name), long=True)[0]
+        s = (cmds.listRelatives(x, shapes=True, fullPath=True) or [x])[0]
+        try:
+            s = cmds.ls(cmds.rename(s, name.split(":")[-1] + "Shape"), long=True)[0]
+        except Exception:
+            pass
+    if parent:
+        x = cmds.parent(x, parent, relative=True)[0]
+        x = cmds.ls(x, long=True)[0]
+        s = (cmds.listRelatives(x, shapes=True, fullPath=True) or [x])[0]
+    return x, s
+
+
+def _adopt_existing(x, l, node_of):
+    """子を持つライト（USD では Xform として読み込まれた）: 読み込んだトランスフォームにライトのシェイプを移す"""
+    ex = node_of(l["path"]) if l.get("path") else None
+    if not ex or ex == x or cmds.nodeType(ex) != "transform":
+        return x
+    shapes = cmds.listRelatives(x, shapes=True, fullPath=True) or []
+    for s in shapes:
+        cmds.parent(s, ex, shape=True, relative=True)
+    # キー（移動・回転）は読み込んだトランスフォームが持っているので、作った方は消す
+    cmds.delete(x)
+    return ex
+
+
+def _file_node(path, ns_name):
+    f = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=ns_name)
+    cmds.setAttr(f + ".fileTextureName", path, type="string")
+    if path.lower().endswith((".exr", ".hdr", ".tx")):
+        for cs in ("scene-linear Rec.709-sRGB", "scene-linear Rec 709/sRGB", "Linear Rec.709 (sRGB)", "Raw"):
+            try:
+                cmds.setAttr(f + ".colorSpace", cs, type="string")
+                if cmds.getAttr(f + ".colorSpace") == cs:
+                    break
+            except Exception:
+                pass
+    return f
+
+
+def _set_xform(x, l, size_scale=(1.0, 1.0, 1.0), use_local=True, pre=None):
+    """USD のワールド行列（ステージの単位）をトランスフォームに。動くものはキー。
+    親（読み込んだノード）の今のワールド行列から、ローカルの値を求める（Maya USD は単位を合わせるために
+    「…_converted」の親を作って倍率を掛けることがあるので、USD のローカルの値はそのまま使えない）"""
+    from . import track
+    smps = l["world"]
+    k = float(l.get("mpu") or 0.01) / _CM            # ステージの単位 → cm（内部単位）
+    ui = _CM / up_and_mpu()[1]                       # cm → シーンの単位
+    par = cmds.listRelatives(x, parent=True, fullPath=True)
+    prev = None
+    anim = len(smps) > 1
+    cmds.setAttr(x + ".rotateOrder", 0)
+    for t, W in smps:
+        if pre:
+            W = track.mul(pre, W)
+        W = [list(r) for r in W]
+        W[3] = [W[3][0] * k, W[3][1] * k, W[3][2] * k, 1.0]
+        if par:
+            pm = cmds.getAttr(par[0] + ".worldMatrix[0]", time=t) if (anim and t is not None) else cmds.getAttr(par[0] + ".worldMatrix[0]")
+            P = [[float(pm[i * 4 + j]) for j in range(4)] for i in range(4)]
+            W = track.mul(W, track.inverse(P))
+        tr, r, sc = track.decompose(W, "XYZ", prev)
+        prev = r
+        tr = [v * ui for v in tr]
+        if anim:
+            for i, ax in enumerate("XYZ"):
+                cmds.setKeyframe(x, attribute="translate" + ax, time=t, value=tr[i])
+                cmds.setKeyframe(x, attribute="rotate" + ax, time=t, value=r[i])
+        else:
+            cmds.setAttr(x + ".translate", *tr)
+            cmds.setAttr(x + ".rotate", *r)
+    cmds.setAttr(x + ".scale", *[a * b for a, b in zip(size_scale, sc)])
+
+
+def _key_values(node, attr, l, fn):
+    """強さ・色のアニメーション: q のサンプルごとに fn(q) をキーにする"""
+    if not l.get("q_samples"):
+        return
+    for t, q in l["q_samples"]:
+        try:
+            cmds.setKeyframe(node, attribute=attr, time=t, value=fn(q))
+        except Exception:
+            pass
+
+
+def _key_color(node, attr, l):
+    if not l.get("color_samples"):
+        return
+    for t, c in l["color_samples"]:
+        for i, ch in enumerate("RGB"):
+            try:
+                cmds.setKeyframe(node, attribute=attr + ch, time=t, value=c[i])
+            except Exception:
+                pass
+
+
+def _restore_native_light(l, name, parent):
+    nat = l["native"]
+    if nat.get("type") not in _node_types():
+        return None
+    x, s = _new_light(nat["type"], name, parent)
+    # V-Ray は単位（units）を変えると強さを換算し直すので、単位を先に入れる
+    for a, (t, v) in sorted(nat.get("attrs", {}).items(), key=lambda kv: (kv[0] != "units", kv[0])):
+        try:
+            if t == "string":
+                cmds.setAttr(s + "." + a, v or "", type="string")
+            elif isinstance(v, list):
+                if t in ("float2", "float3", "double2", "double3", "long2", "long3", "short2", "short3"):
+                    cmds.setAttr(s + "." + a, *v, type=t)
+                else:
+                    cmds.setAttr(s + "." + a, *v)
+            else:
+                cmds.setAttr(s + "." + a, v)
+        except Exception:
+            pass
+    for a, kv in sorted((nat.get("keys") or {}).items()):
+        for t, v in kv:
+            try:
+                cmds.setKeyframe(s, attribute=a, time=t, value=v)
+            except Exception:
+                pass
+    for f in nat.get("files") or []:
+        if f.get("node") is None and f.get("attr"):
+            _sa(s, f["attr"], f.get("resolved") or f.get("path") or "", type="string")
+    net = nat.get("net")
+    if net and net.get("net"):
+        nn = dict(net["net"])
+        res = {f["node"]: f.get("resolved") for f in nat.get("files") or [] if f.get("node")}
+        for f in nn.get("files") or []:
+            if res.get(f["node"]):
+                f["resolved"] = res[f["node"]]
+        try:
+            r = _rebuild_network(nn)
+            if r and r[0]:
+                out = "outColor" if cmds.attributeQuery("outColor", node=r[0], exists=True) else "outAlpha"
+                cmds.connectAttr(r[0] + "." + out, s + "." + net["attr"], force=True)
+        except Exception as e:
+            core.log("ライトのテクスチャを作り直せません %s: %s" % (name, e))
+    return x, s
+
+
+def create_lights(ls, o, ns, node_of):
+    """read_lights の結果 → Maya のライト。戻り値: 作ったトランスフォーム"""
+    from . import lights, track
+    target = _light_target()
+    made, skipped = [], []
+    up, mpu = up_and_mpu()
+    ui = mpu / _CM                   # シーンの単位 → cm（内部単位）
+    for l in ls:
+        name = core.sanitize(l["name"])
+        parent = node_of(l["parent"]) if l.get("parent") else None
+        try:
+            if l["type"] == "mesh":
+                x = _mesh_light(l, target, node_of)
+                if x:
+                    made.append(x)
+                else:
+                    skipped.append(l["name"])
+                continue
+            nat = l.get("native") or {}
+            res = None
+            if nat.get("app") == "maya" and o.get("native_materials", True):
+                try:
+                    res = _restore_native_light(l, name, parent)
+                except Exception as e:
+                    core.log("元のライトを作り直せません（共通の値で作ります） %s: %s" % (name, e))
+                    res = None
+            if res:
+                x, s = res
+                nt = cmds.nodeType(s)
+                size = (1.0, 1.0, 1.0)
+                if nt in ("areaLight", "aiAreaLight"):
+                    if l["type"] == "rect":
+                        size = (l["width"] / _CM / 2.0, l["height"] / _CM / 2.0, 1.0)
+                    elif l["type"] in ("disk",):
+                        size = (l["radius"] / _CM, l["radius"] / _CM, 1.0)
+                    elif l["type"] == "cylinder":
+                        size = (l["radius"] / _CM, l["length"] / _CM / 2.0, l["radius"] / _CM)
+                pre = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] \
+                    if (nt == "aiAreaLight" and l["type"] == "cylinder") else (_IES_PRE if nt in _IES_NODES else None)
+                if nt == "VRayLightRectShape":
+                    if l["type"] == "rect":
+                        _sa(s, "uSize", l["width"] / _CM / 2.0); _sa(s, "vSize", l["height"] / _CM / 2.0)
+                    elif l["type"] == "disk":
+                        _sa(s, "uSize", l["radius"] / _CM); _sa(s, "vSize", l["radius"] / _CM)
+                elif nt == "VRayLightSphereShape" and l["radius"] > 0:
+                    _sa(s, "radius", l["radius"] / _CM)
+                _set_xform(x, l, size, use_local=parent is not None, pre=pre)
+                made.append(_adopt_existing(x, l, node_of))
+                continue
+            x = _build_light(l, target, name, parent, mpu)
+            if x:
+                made.append(_adopt_existing(x, l, node_of))
+            else:
+                skipped.append(l["name"])
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません %s: %s\n%s" % (l.get("name"), e, traceback.format_exc()))
+            skipped.append(l.get("name"))
+    if made:
+        core.log("ライトを作りました（%s）: %d 個" % (target, len(made)))
+    if skipped:
+        core.notify("作れなかったライトがあります: %s" % ", ".join(str(s) for s in skipped[:5]), error=True)
+    return made
+
+
+def _common_attrs(s, l, target, nt):
+    from . import lights
+    col = list(l["color"])
+    if target == "vray" and nt.startswith("VRay"):
+        _sa(s, "color", *col, type="double3") or _sa(s, "lightColor", *col, type="double3")
+        if l.get("temperature"):
+            _sa(s, "colorMode", 1)
+            _sa(s, "temperature", float(l["temperature"]))
+        _sa(s, "shadows", bool(l.get("shadow", True)))
+        _sa(s, "affectDiffuse", l.get("diffuse", 1.0) > 0)
+        _sa(s, "affectSpecular", l.get("specular", 1.0) > 0)
+        if nt in ("VRayLightRectShape", "VRayLightSphereShape", "VRayLightDomeShape", "VRaySunShape"):
+            _sa(s, "invisible", not l.get("camera", True))
+        _key_color(s, "color", l)
+        return
+    _sa(s, "color", *col, type="float3") or _sa(s, "color", *col, type="double3")
+    if l.get("temperature"):
+        _sa(s, "aiUseColorTemperature", True)
+        _sa(s, "aiColorTemperature", float(l["temperature"]))
+        # UsdLux（輝度 = 1）→ Arnold（最大 = 1）: 強さを割る（キーも）
+        f = lights.arnold_temp_factor(l["temperature"])
+        for a in ("intensity",):
+            if cmds.attributeQuery(a, node=s, exists=True):
+                keys = cmds.keyframe(s, attribute=a, q=True, timeChange=True, valueChange=True) or []
+                if keys:
+                    for i in range(0, len(keys), 2):
+                        cmds.setKeyframe(s, attribute=a, time=keys[i], value=keys[i + 1] / f)
+                else:
+                    cmds.setAttr(s + "." + a, cmds.getAttr(s + "." + a) / f)
+    _sa(s, "aiCastShadows", bool(l.get("shadow", True)))
+    _sa(s, "aiDiffuse", float(l.get("diffuse", 1.0)))
+    _sa(s, "aiSpecular", float(l.get("specular", 1.0)))
+    _key_color(s, "color", l)
+
+
+def _build_light(l, target, name, parent, mpu):
+    from . import lights
+    t = l["type"]
+    pre = None
+    size = (1.0, 1.0, 1.0)
+    use_local = parent is not None
+    if t == "dome":
+        if target == "vray":
+            x, s = _new_light("VRayLightDomeShape", name, parent)
+            _sa(s, "intensityMult", l["q"])
+            _key_values(s, "intensityMult", l, lambda q: q)
+            if l.get("texture"):
+                f = _file_node(l["texture"], name + "_hdri")
+                cmds.connectAttr(f + ".outColor", s + ".domeTex", force=True)
+                _sa(s, "useDomeTex", True)
+        elif target == "arnold":
+            x, s = _new_light("aiSkyDomeLight", name, parent)
+            v = lights.arnold_values(l, _CM)
+            _sa(s, "intensity", v["intensity"]); _sa(s, "aiExposure", v["exposure"])
+            _key_values(s, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+            _sa(s, "format", 2)
+            _sa(s, "camera", 1.0 if l.get("camera", True) else 0.0)
+            if l.get("texture"):
+                f = _file_node(l["texture"], name + "_hdri")
+                cmds.connectAttr(f + ".outColor", s + ".color", force=True)
+        else:
+            return None
+        _common_attrs(s, l, target, cmds.nodeType(s))
+        if l.get("texture"):
+            pass
+        _set_xform(x, l, size, use_local)
+        return x
+    if t == "distant":
+        if target == "vray" and l.get("sun") and "VRaySunShape" in _node_types():
+            x, s = _new_light("VRaySunShape", name, parent)
+            _sa(s, "intensityMult", l["q"] / lights.SUN_E)
+            _sa(s, "sizeMultiplier", max(0.01, l.get("angle", 0.53) / 0.53))
+            _key_values(s, "intensityMult", l, lambda q: q / lights.SUN_E)
+        else:
+            x, s = _new_light("directionalLight", name, parent)
+            v = lights.arnold_values(l, _CM)
+            _sa(s, "intensity", v["intensity"]); _sa(s, "aiExposure", v["exposure"])
+            _sa(s, "aiAngle", float(l.get("angle") or 0.0))
+            _key_values(s, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+        _common_attrs(s, l, target, cmds.nodeType(s))
+        _set_xform(x, l, size, use_local)
+        return x
+    if t == "sphere" and l.get("ies"):
+        f = l["ies"]["file"]
+        if target == "vray" and "VRayLightIESShape" in _node_types():
+            x, s = _new_light("VRayLightIESShape", name, parent)
+            pk = l["ies"].get("peak") or lights.K_LM
+            _sa(s, "iesFile", f, type="string")
+            _sa(s, "intensityMult", lights.j_of(l) * lights.K_LM / pk)
+            _key_values(s, "intensityMult", l, lambda q: lights.j_of(l, q) * lights.K_LM / pk)
+        elif target == "arnold":
+            x, s = _new_light("aiPhotometricLight", name, parent)
+            v = lights.arnold_values(l, _CM)
+            _sa(s, "aiFilename", f, type="string")
+            _sa(s, "intensity", v["intensity"]); _sa(s, "exposure", v["exposure"])
+            _sa(s, "aiRadius", float(l["ies"].get("radius") or 0.0) / _CM)
+            _key_values(s, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+        else:
+            x, s = _new_light("pointLight", name, parent)
+            _sa(s, "intensity", lights.j_of(l) / (_CM * _CM)); _sa(s, "decayRate", 2)
+        _common_attrs(s, l, target, cmds.nodeType(s))
+        _set_xform(x, l, size, use_local, pre=_IES_PRE if cmds.nodeType(s) in _IES_NODES else None)
+        return x
+    if t == "sphere":
+        if target == "vray" and not l.get("point") and not l.get("spot"):
+            x, s = _new_light("VRayLightSphereShape", name, parent)
+            _sa(s, "radius", l["radius"] / _CM); _sa(s, "units", 0); _sa(s, "intensityMult", l["q"])
+            _key_values(s, "intensityMult", l, lambda q: q)
+        else:
+            x, s = _new_light("spotLight" if l.get("spot") else "pointLight", name, parent)
+            v = lights.arnold_values(l, _CM)
+            _sa(s, "intensity", v["intensity"]); _sa(s, "aiExposure", v["exposure"]); _sa(s, "aiNormalize", True)
+            _sa(s, "aiRadius", l["radius"] / _CM)
+            _sa(s, "decayRate", 2)
+            _key_values(s, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+            if l.get("spot"):
+                sm = lights.spot_to_maya(l["spot"])
+                _sa(s, "coneAngle", sm["coneAngle"]); _sa(s, "penumbraAngle", sm["penumbraAngle"])
+        _common_attrs(s, l, target, cmds.nodeType(s))
+        _set_xform(x, l, size, use_local)
+        return x
+    # 面光源
+    if target == "vray":
+        x, s = _new_light("VRayLightRectShape", name, parent)
+        if t == "disk":
+            _sa(s, "shapeType", 1); _sa(s, "uSize", l["radius"] / _CM); _sa(s, "vSize", l["radius"] / _CM)
+        else:
+            if t == "cylinder":
+                core.log("V-Ray: 円柱のライト %s は同じ面積の四角形にします" % name)
+                w, h = l["length"], math.pi * l["radius"]
+            else:
+                w, h = l["width"], l["height"]
+            _sa(s, "uSize", w / _CM / 2.0); _sa(s, "vSize", h / _CM / 2.0)
+        _sa(s, "units", 0); _sa(s, "intensityMult", l["q"])
+        _sa(s, "doubleSided", bool(l.get("two_sided")))
+        _key_values(s, "intensityMult", l, lambda q: q)
+        if l.get("texture"):
+            f = _file_node(l["texture"], name + "_tex")
+            cmds.connectAttr(f + ".outColor", s + ".rectTex", force=True)
+            _sa(s, "useRectTex", True)
+    else:
+        nt = "aiAreaLight" if target == "arnold" else "areaLight"
+        x, s = _new_light(nt, name, parent)
+        v = lights.arnold_values(l, _CM)
+        if nt == "aiAreaLight":
+            _sa(s, "normalize", False); _sa(s, "exposure", v["exposure"])
+            _sa(s, "aiCamera", 1.0 if l.get("camera", True) else 0.0)
+            if t in ("disk", "cylinder"):
+                _sa(s, "aiTranslator", "disk" if t == "disk" else "cylinder", type="string")
+        else:
+            _sa(s, "aiNormalize", False); _sa(s, "aiExposure", v["exposure"])
+            if t != "rect":
+                core.log("Maya の areaLight: %s（%s）は同じ面積の四角形にします" % (name, t))
+        _sa(s, "intensity", v["intensity"])
+        _key_values(s, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+        if t == "disk":
+            size = (l["radius"] / _CM, l["radius"] / _CM, 1.0) if nt == "aiAreaLight" else \
+                (l["radius"] * math.sqrt(math.pi) / 2.0 / _CM,) * 2 + (1.0,)
+        elif t == "cylinder":
+            if nt == "aiAreaLight":
+                size = (l["radius"] / _CM, l["length"] / _CM / 2.0, l["radius"] / _CM)
+                pre = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+            else:
+                size = (l["length"] / _CM / 2.0, math.pi * l["radius"] / _CM / 2.0, 1.0)
+        else:
+            size = (l["width"] / _CM / 2.0, l["height"] / _CM / 2.0, 1.0)
+    _common_attrs(s, l, target, cmds.nodeType(s))
+    _set_xform(x, l, size, use_local, pre=pre)
+    return x
+
+
+def _mesh_light(l, target, node_of):
+    """メッシュライト: 読み込んだメッシュを光らせる"""
+    from . import lights
+    mx = node_of(l["mesh"])
+    if not mx:
+        return None
+    shp = (cmds.listRelatives(mx, shapes=True, fullPath=True, type="mesh", noIntermediate=True) or [None])[0]
+    if shp is None and cmds.nodeType(mx) == "mesh":
+        shp, mx = mx, cmds.listRelatives(mx, parent=True, fullPath=True)[0]
+    if shp is None:
+        return None
+    if target == "vray" and "VRayLightMesh" in _node_types():
+        vl = cmds.shadingNode("VRayLightMesh", asLight=True, name=l["name"] + "_meshLight")
+        cmds.sets(mx, add=vl)
+        _sa(vl, "units", 0); _sa(vl, "intensityMult", l["q"])
+        _sa(vl, "doubleSided", bool(l.get("two_sided")))
+        _sa(vl, "invisible", not l.get("mesh_visible", True))
+        _common_attrs(vl, l, "vray", "VRayLightMesh")
+        return vl
+    if target != "arnold":
+        return None
+    # MtoA の「Create Mesh Light」と同じ形: メッシュのトランスフォームの子に light_<名前> のトランスフォームを作り、その下に aiMeshLight。
+    # （メッシュのトランスフォームの下に直接置くとシェイプが 2 つになり、もう一度ストックしたとき USD の階層が 1 段増える）
+    base = mx.split("|")[-1].split(":")[-1]
+    lx = cmds.createNode("transform", parent=mx, name="light_" + base)
+    ml = cmds.createNode("aiMeshLight", parent=lx, name="light_" + base + "Shape")
+    cmds.connectAttr(shp + ".outMesh", ml + ".inMesh", force=True)
+    try:
+        cmds.connectAttr("%s.instObjGroups[0]" % ml, "defaultLightSet.dagSetMembers", nextAvailable=True)
+    except Exception:
+        pass
+    v = lights.arnold_values(l, _CM)
+    _sa(ml, "intensity", v["intensity"]); _sa(ml, "aiExposure", v["exposure"]); _sa(ml, "aiNormalize", False)
+    _sa(ml, "lightVisible", bool(l.get("camera", True)))
+    _sa(ml, "showOriginalMesh", bool(l.get("mesh_visible", True)))
+    try:
+        cmds.connectAttr(ml + ".showOriginalMesh", shp + ".visibility", force=True)
+    except Exception:
+        if not l.get("mesh_visible", True):
+            _sa(shp, "visibility", False)
+    _key_values(ml, "intensity", l, lambda q: lights.arnold_values(l, _CM, q)["intensity"])
+    _common_attrs(ml, l, "arnold", "aiMeshLight")
+    return mx
 
 
 # --------------------------------------------------------------------------------------

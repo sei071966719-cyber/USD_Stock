@@ -672,8 +672,764 @@ def _restore_instances(pairs):
         core.log("インスタンスに戻せなかったノードがあります: %d 個" % bad)
 
 
+# --------------------------------------------------------------------------------------
+# ライト（ストック: Arnold_Light・測光ライト・Sun Positioner・V-Ray のライト → 共通の形。ペースト: その逆）
+# MAXtoA の実測（_test/lights/calib_max*.py。cm と m のシーン、白い床の画素 = E/π）:
+#   Arnold_Light の shapeType: 0 点 / 1 平行 / 2 スポット / 3 クアッド / 4 円 / 5 円柱 / 6 Skydome / 7 IES / 8 メッシュ
+#   クアッドの一辺 = quadX / 2（quadX=200 の光が 1 m 四方と同じ明るさ。円の半径は lightRadius どおり）
+#   強さは Maya の Arnold と同じ（長さはシステム単位）。Skydome はノードの軸がそのまま UsdLux の Dome の軸
+#   測光ライト: intensity はいつも cd。点・スポット・球・円 J = cd / 478（W/sr 相当・m）、四角 J = cd / (478π)、
+#   配光（Web）J(最大) = cd × ファイルの最大 cd / (478 × 683)。単位（cm / m）に関係しない
+# --------------------------------------------------------------------------------------
+MAX_LM = 478.0               # MAXtoA が測光の cd を Arnold の値に直す係数（実測。物理の 683 lm/W とは違う）
+_AI_SHAPE = {0: "point", 1: "distant", 2: "spot", 3: "quad", 4: "disk", 5: "cylinder", 6: "dome", 7: "ies", 8: "mesh"}
+_CYL_PRE = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+
+
+def _is_light_node(n):
+    try:
+        return rt.superClassOf(n) == rt.light and str(rt.classOf(n)) not in ("Targetobject",)
+    except Exception:
+        return False
+
+
+def _m_rows(M):
+    rows = [M.row1, M.row2, M.row3, M.row4]
+    W = [[float(r.x), float(r.y), float(r.z), 0.0] for r in rows]
+    W[3][3] = 1.0
+    return W
+
+
+def _ortho(W, mpu):
+    import math
+    s = [math.sqrt(sum(W[i][j] ** 2 for j in range(3))) for i in range(3)]
+    out = [list(r) for r in W]
+    for i in range(3):
+        for j in range(3):
+            out[i][j] /= (s[i] or 1.0)
+    for j in range(3):
+        out[3][j] *= mpu
+    return out, s
+
+
+def _col(c):
+    try:
+        return [float(c.r) / 255.0, float(c.g) / 255.0, float(c.b) / 255.0]
+    except Exception:
+        return [1.0, 1.0, 1.0]
+
+
+def _chain_of(n):
+    chain, p = [], n
+    while p is not None:
+        chain.insert(0, str(p.name))
+        p = p.parent
+    return chain
+
+
+def _jsonable(v):
+    if isinstance(v, (bool, int, float, str)):
+        return v
+    try:
+        if rt.classOf(v) == rt.Color:
+            return {"color": [float(v.r), float(v.g), float(v.b)]}
+        if rt.classOf(v) == rt.Point3:
+            return {"p3": [float(v.x), float(v.y), float(v.z)]}
+        if rt.classOf(v) == rt.Name:
+            return {"name": str(v)}
+    except Exception:
+        pass
+    return None
+
+
+def _dump_light_props(n):
+    props, files = {}, []
+    for p in rt.getPropNames(n):
+        k = str(p)
+        try:
+            v = rt.getProperty(n, p)
+        except Exception:
+            continue
+        if k in ("texmap", "projectorMap", "shadowProjectorMap") and v is not None:
+            f = _get(v, "filename") or _get(v, "fileName")
+            if f:
+                files.append({"node": None, "attr": k, "path": str(f).replace("\\", "/")})
+            continue
+        if k in ("webFile", "filename", "ies_file") and v:
+            files.append({"node": None, "attr": k, "path": str(v).replace("\\", "/")})
+            continue
+        j = _jsonable(v)
+        if j is not None:
+            props[k] = j
+    return props, files
+
+
+def _light_anim(n):
+    try:
+        f = rt.execute("fn _spObjAnim n = (local r = n.isAnimated; for i = 1 to n.baseObject.numSubs do "
+                       "(try (if n.baseObject[i].isAnimated do r = true) catch()); r)")
+        return bool(f(n))
+    except Exception:
+        return False
+
+
+def _sun_dir_rows(n):
+    """Sun Positioner: 太陽の方向（方位角は北から東回り、北は +Y を north_direction_deg 回したもの）→ 行列の行（ローカル Z = 太陽の方向）"""
+    import math
+    az, al = math.radians(float(n.azimuth_deg)), math.radians(float(n.altitude_deg))
+    nd = math.radians(float(_get(n, "north_direction_deg", 0.0) or 0.0))
+    v = [math.sin(az) * math.cos(al), math.cos(az) * math.cos(al), math.sin(al)]
+    c, s = math.cos(nd), math.sin(nd)
+    v = [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
+    z = v
+    up = [0.0, 0.0, 1.0] if abs(z[2]) < 0.99 else [0.0, 1.0, 0.0]
+    x = [up[1] * z[2] - up[2] * z[1], up[2] * z[0] - up[0] * z[2], up[0] * z[1] - up[1] * z[0]]
+    k = math.sqrt(sum(a * a for a in x))
+    x = [a / k for a in x]
+    y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
+    return [x + [0.0], y + [0.0], z + [0.0], [0.0, 0.0, 0.0, 1.0]]
+
+
+def _light_spec(n, frames, mpu):
+    import math
+    from . import lights
+    cls = str(rt.classOf(n))
+    name = str(n.name)
+    sp = lights.new_spec(name, _chain_of(n), "sphere", source=cls)
+    anim = bool(frames) and (_is_animated([n]) or _light_anim(n))
+    ts = list(range(int(frames[0]), int(frames[1]) + 1)) if anim else [None]
+    for t in ts:
+        with pymxs.attime(t if t is not None else rt.sliderTime):
+            W, s = _ortho(_m_rows(n.transform), mpu)
+            g = lambda k, d=None: _get(n, k, d)
+            photo = (cls.startswith("Free_") or cls.startswith("Target_")) and cls != "Targetobject"
+            col = _col(g("rgbFilter")) if photo else _col(g("color") if cls != "Directionallight" and cls != "TargetDirectionallight" else g("rgb"))
+            q = 1.0
+            avg = (s[0] + s[1] + s[2]) / 3.0
+            if cls == "Arnold_Light":
+                st = _AI_SHAPE.get(int(g("shapeType", 3)), "quad")
+                I, e, norm = float(g("intensity", 1.0)), float(g("exposure", 0.0)), bool(g("normalize", False))
+                sp["exposure"] = e
+                r = float(g("lightRadius", 0.0) or 0.0) * avg * mpu
+                if st in ("point", "spot"):
+                    sp.update(type="sphere", point=r <= 0, radius=r)
+                    q = lights.arnold_to_q("point" if r <= 0 else "sphere", I, e, norm, mpu, radius_m=r)
+                    if st == "spot":
+                        ca = float(g("Cone_Angle", 60.0)) / 2.0
+                        pa = float(g("penumbra_angle", 0.0))
+                        sp["spot"] = {"angle": ca, "softness": max(0.0, min(1.0, pa / ca)) if ca > 0 else 0.0}
+                elif st == "distant":
+                    sp.update(type="distant", angle=float(g("angle", 0.5)))
+                    q = I * 2.0 ** e
+                elif st == "quad":
+                    w, h = float(g("quadX", 24.0)) / 2.0 * s[0] * mpu, float(g("quadY", 24.0)) / 2.0 * s[1] * mpu
+                    sp.update(type="rect", width=w, height=h)
+                    q = lights.arnold_to_q("rect", I, e, norm, mpu, size_area_m2=w * h)
+                elif st == "disk":
+                    sp.update(type="disk", radius=r)
+                    q = lights.arnold_to_q("disk", I, e, norm, mpu, size_area_m2=math.pi * r * r)
+                elif st == "cylinder":
+                    ln = float(g("height", 48.0)) * s[1] * mpu
+                    sp.update(type="cylinder", radius=r, length=ln)
+                    W = [W[1][:], [-v for v in W[0]], W[2][:], W[3][:]]
+                    q = lights.arnold_to_q("cylinder", I, e, norm, mpu, size_area_m2=2 * math.pi * r * ln)
+                elif st == "dome":
+                    tm = g("texmap") if g("useTexmap", False) else None
+                    f = (_get(tm, "filename") or _get(tm, "fileName")) if tm is not None else None
+                    sp.update(type="dome", texture=str(f).replace("\\", "/") if f else None)
+                    q = I * 2.0 ** e
+                    if f:
+                        col = [1.0, 1.0, 1.0]
+                elif st == "ies":
+                    f = str(g("filename", "") or "")
+                    sp.update(type="sphere", point=True, radius=0.0,
+                              ies={"file": f, "radius": float(g("photometricRadius", 0.0) or 0.0) * mpu})
+                    q = lights.arnold_to_q("ies", I, e, True, mpu, ies_peak_cd=lights.ies_peak(f))
+                elif st == "mesh":
+                    mn = g("lightMesh")
+                    a = 1.0
+                    if mn is not None:
+                        sp["mesh_chain"] = _chain_of(mn)
+                        try:
+                            a = float(rt.execute("fn _spArea n = (local m = snapshotAsMesh n; local a = 0.0; "
+                                                 "for i = 1 to m.numfaces do a += meshop.getFaceArea m i; delete m; a)")(mn)) * mpu * mpu
+                        except Exception:
+                            a = 1.0
+                    sp.update(type="mesh")
+                    q = lights.arnold_to_q("mesh", I, e, norm, mpu, size_area_m2=a)
+                sp["camera"] = float(g("camera", 1.0) or 0.0) > 0 and st in ("quad", "disk", "cylinder", "dome", "mesh")
+                sp["shadow"] = bool(g("cast_shadows", True))
+                sp["diffuse"], sp["specular"] = float(g("Diffuse", 1.0)), float(g("Specular", 1.0))
+                # MAXtoA の色: useColor がオンなら color（Kelvin は無視される）、オフで useKelvin なら色温度。
+                # 色温度は輝度 = 1 にそろえた色（UsdLux と同じ。実測 3000K = ACEScg で (1.36, 0.91, 0.35)）。filter は常に掛かる
+                if g("useKelvin", False) and not g("useColor", True):
+                    sp["temperature"] = float(g("kelvin", 6500.0))
+                if not g("useColor", True):
+                    col = [1.0, 1.0, 1.0]
+                fc = _col(g("filter")) if g("filter") is not None else [1.0, 1.0, 1.0]
+                col = [a * b for a, b in zip(col, fc)]
+            elif cls in ("Directionallight", "TargetDirectionallight"):
+                # 標準の平行光源（このツールが「測光」の貼り先で作るもの）: 倍率 = 照度 E
+                sp.update(type="distant", angle=0.0)
+                q = float(g("multiplier", 1.0))
+                sp["camera"] = False
+            elif photo:
+                tp = str(g("type", "Free_Point")).replace("Target_", "Free_")
+                cd = float(g("intensity", 1500.0))
+                if g("useMultiplier", False):
+                    cd *= float(g("multiplier", 100.0)) / 100.0
+                dist = int(g("distribution", 0) or 0)
+                J = cd / MAX_LM
+                if tp == "Free_Rectangle":
+                    w, h = float(g("light_length", 48.0)) * s[0] * mpu, float(g("light_Width", 24.0)) * s[1] * mpu
+                    sp.update(type="rect", width=w, height=h)
+                    q = cd / (MAX_LM * math.pi) / (w * h)
+                elif tp == "Free_Disc":
+                    r = float(g("light_Radius", 5.5)) * avg * mpu
+                    sp.update(type="disk", radius=r)
+                    q = J / (math.pi * r * r)
+                elif tp == "Free_Sphere":
+                    r = float(g("light_Radius", 5.5)) * avg * mpu
+                    sp.update(type="sphere", radius=r, point=False)
+                    q = J / (math.pi * r * r)
+                elif tp in ("Free_Line", "Free_Cylinder"):
+                    ln = float(g("light_length", 48.0)) * s[0] * mpu
+                    r = float(g("light_Radius", 0.5) or 0.5) * avg * mpu if tp == "Free_Cylinder" else 0.005
+                    sp.update(type="cylinder", radius=r, length=ln)
+                    # 測光の線光源はローカル X が軸（UsdLux の円柱と同じ）
+                    q = J / (2.0 * r * ln)
+                else:
+                    sp.update(type="sphere", point=True, radius=0.0)
+                    q = J
+                if dist == 3 and g("webFile"):
+                    f = str(g("webFile"))
+                    pk = lights.ies_peak(f) or lights.K_LM
+                    sp.update(type="sphere", point=True, radius=0.0, ies={"file": f})
+                    q = cd * pk / (MAX_LM * lights.K_LM)
+                elif dist == 2:
+                    sp["spot"] = lights.spot_from_maya(float(g("hotspot", 30.0)), (float(g("falloff", 60.0)) - float(g("hotspot", 30.0))) / 2.0)
+                if g("useKelvin", False):
+                    sp["temperature"] = float(g("kelvin", 3600.0))
+                sp["shadow"] = bool(g("castShadows", True))
+                sp["diffuse"] = 1.0 if g("affectDiffuse", True) else 0.0
+                sp["specular"] = 1.0 if g("affectSpecular", True) else 0.0
+                sp["camera"] = False
+            elif cls in ("SunPositioner", "Sun_Positioner"):
+                W = _sun_dir_rows(n)
+                sp.update(type="distant", sun=True, angle=0.53)
+                q = lights.SUN_E
+                env = rt.environmentMap
+                try:
+                    if env is not None and "physical" in str(rt.classOf(env)).lower():
+                        q *= float(_get(env, "global_intensity", 1.0)) * float(_get(env, "sun_intensity", 1.0))
+                except Exception:
+                    pass
+                col = [1.0, 1.0, 1.0]
+                sp["camera"] = False
+            elif cls == "VRayLight":
+                tp = int(g("type", 0))
+                u = int(g("normalizeColor", 0) or 0)
+                mult = float(g("multiplier", 30.0))
+                two = bool(g("doubleSided", False))
+                sp["two_sided"] = two
+                if tp == 1:
+                    tm = g("texmap") if g("texmap_on", False) else None
+                    f = (_get(tm, "filename") or _get(tm, "fileName")) if tm is not None else None
+                    sp.update(type="dome", texture=str(f).replace("\\", "/") if f else None)
+                    q = mult
+                elif tp == 2:
+                    r = float(g("size0", 10.0)) * avg * mpu
+                    sp.update(type="sphere", radius=r, point=False)
+                    q = lights.vray_to_q(u, mult, 4 * math.pi * r * r)
+                elif tp == 4:
+                    r = float(g("size0", 10.0)) * s[0] * mpu
+                    sp.update(type="disk", radius=r)
+                    q = lights.vray_to_q(u, mult, math.pi * r * r, two)
+                else:
+                    w, h = 2 * float(g("size0", 10.0)) * s[0] * mpu, 2 * float(g("size1", 10.0)) * s[1] * mpu
+                    sp.update(type="rect", width=w, height=h)
+                    q = lights.vray_to_q(u, mult, w * h, two)
+                sp["camera"] = not bool(g("invisible", False))
+            elif cls == "VRaySun":
+                sp.update(type="distant", sun=True, angle=0.53 * float(g("size_multiplier", 1.0) or 1.0))
+                q = float(g("intensity_multiplier", 1.0)) * lights.SUN_E
+                col = [1.0, 1.0, 1.0]
+                sp["camera"] = not bool(g("invisible", False))
+            elif cls == "VRayIES":
+                f = str(g("ies_file", "") or "")
+                pk = lights.ies_peak(f) or lights.K_LM
+                sp.update(type="sphere", point=True, radius=0.0, ies={"file": f})
+                q = float(g("multiplier", 1.0) or 1.0) * pk / lights.K_LM
+            else:
+                return None
+            sp["samples"].append({"t": t, "world": W, "q": float(q), "color": col})
+    sp["q"], sp["color"] = sp["samples"][0]["q"], sp["samples"][0]["color"]
+    try:
+        props, files = _dump_light_props(n)
+        sp["native"] = {"app": "max", "type": cls, "props": props, "files": files}
+    except Exception as e:
+        core.log("ライトの元の設定を保存できません %s: %s" % (name, e))
+    return sp
+
+
+def _collect_lights(nodes, o):
+    up, mpu = up_and_mpu()
+    frames = None
+    if o.get("animation"):
+        frames = (int(rt.animationRange.start.frame), int(rt.animationRange.end.frame))
+    out = []
+    for n in nodes:
+        if not _is_light_node(n):
+            continue
+        try:
+            sp = _light_spec(n, frames, mpu)
+            if sp:
+                out.append(sp)
+            else:
+                core.log("このライトは渡せません: %s（%s）" % (n.name, rt.classOf(n)))
+        except Exception as e:
+            import traceback
+            core.log("ライトを読み取れません %s: %s\n%s" % (n.name, e, traceback.format_exc()))
+    return out
+
+
+# ---- 貼り付け ----
+def _light_target():
+    if _vray_active() and _get(rt, "VRayLight") is not None:
+        return "vray"
+    if _arnold_active() and _get(rt, "Arnold_Light") is not None:
+        return "arnold"
+    return "photometric"
+
+
+def _mat3(W):
+    return rt.matrix3(rt.point3(*W[0][:3]), rt.point3(*W[1][:3]), rt.point3(*W[2][:3]), rt.point3(*W[3][:3]))
+
+
+def _place(n, l, pre=None, scale=None):
+    """USD のワールド行列（ステージ = システム単位）→ ノードの transform（ワールド）。動くものはキー"""
+    from . import track
+    smps = l["world"]
+    anim = len(smps) > 1
+
+    def M_of(W):
+        if pre:
+            W = track.mul(pre, W)
+        if scale:
+            W = [[W[i][j] * (scale[i] if i < 3 and j < 3 else 1.0) for j in range(4)] for i in range(4)]
+        return _mat3(W)
+    if anim:
+        with pymxs.animate(True):
+            for t, W in smps:
+                with pymxs.attime(t):
+                    n.transform = M_of(W)
+    else:
+        n.transform = M_of(smps[0][1])
+
+
+def _key(n, prop, l, fn):
+    if not l.get("q_samples"):
+        return
+    with pymxs.animate(True):
+        for t, q in l["q_samples"]:
+            with pymxs.attime(t):
+                try:
+                    rt.setProperty(n, prop, fn(q))
+                except Exception:
+                    pass
+
+
+def _rgb(c):
+    return rt.color(*[max(0.0, float(x)) * 255.0 for x in c[:3]])
+
+
+def _setp(n, k, v):
+    try:
+        rt.setProperty(n, k, v)
+        return True
+    except Exception:
+        return False
+
+
+def _restore_light(l, name):
+    nat = l["native"]
+    c = _get(rt, nat.get("type") or "")
+    if c is None:
+        return None
+    n = c(name=name)
+    props = nat.get("props", {})
+
+    def val(v):
+        if isinstance(v, dict):
+            if "color" in v:
+                return rt.color(*v["color"])
+            if "p3" in v:
+                return rt.point3(*v["p3"])
+            if "name" in v:
+                return rt.name(v["name"])
+        return v
+    # 種類（shapeType / type / distribution）を先に入れる（変えると強さなどが初期値に戻ることがある）。全体は 2 回入れる
+    for k in ("shapeType", "type", "distribution", "intensityType"):
+        if k in props:
+            _setp(n, k, val(props[k]))
+    # ファイル（配光ファイルを入れると強さがファイルの値に変わる）→ 値（光束などの連動する値は入れない）→ 強さを最後に
+    for f in nat.get("files") or []:
+        p = f.get("resolved") or f.get("path") or ""
+        if f["attr"] == "texmap":
+            _setp(n, "texmap", _hdr_map(p) if p.lower().endswith((".hdr", ".exr")) else rt.Bitmaptexture(filename=p))
+        else:
+            _setp(n, f["attr"], p)
+    linked = ("targeted", "target", "flux", "originalIntensity", "originalFlux")
+    last = ("intensity", "multiplier", "intensity_multiplier", "exposure", "normalize")
+    for _ in range(2):
+        for k, v in props.items():
+            if k in linked or k in last:
+                continue
+            _setp(n, k, val(v))
+    for k in last:
+        if k in props:
+            _setp(n, k, val(props[k]))
+    return n
+
+
+def create_lights(ls, o, new, node_of):
+    from . import lights
+    target = _light_target()
+    up, mpu = up_and_mpu()
+    made, skipped = [], []
+    for l in ls:
+        name = mx_str(l["name"])
+        try:
+            nat = l.get("native") or {}
+            n = None
+            pre, scale = None, None
+            if nat.get("app") == "max" and o.get("native_materials", True):
+                n = _restore_light(l, name)
+                if n is not None:
+                    cls = str(rt.classOf(n))
+                    if cls == "Arnold_Light" and int(_get(n, "shapeType", 3)) == 5:
+                        pre = _CYL_PRE
+                    if cls == "Arnold_Light" and int(_get(n, "shapeType", 3)) == 8:
+                        mn = node_of(l.get("mesh"))
+                        if mn is not None:
+                            n.lightMesh = mn
+                    if cls in ("SunPositioner", "Sun_Positioner"):
+                        n.transform = rt.matrix3(1)     # 太陽の向きは日時・場所の設定で決まる（元の設定に戻した）
+                        made.append(n)
+                        continue
+                    if l.get("q_samples"):
+                        # 強さのキー: 元の値に q の比を掛ける
+                        prop = {"Arnold_Light": "intensity", "Free_Light": "intensity", "Target_Light": "intensity",
+                                "VRayLight": "multiplier", "VRaySun": "intensity_multiplier", "VRayIES": "multiplier"}.get(cls)
+                        if prop:
+                            v0 = float(_get(n, prop, 1.0))
+                            q0 = l["q"] or 1.0
+                            _key(n, prop, l, lambda q: v0 * q / q0)
+            if n is None:
+                if l["type"] == "mesh":
+                    n, pre = _mesh_light(l, target, node_of, mx_str(l["name"] + "_light"), mpu)
+                else:
+                    n, pre = _build(l, target, name, mpu)
+            if n is None:
+                if not (l["type"] == "dome" and target == "photometric"):     # 環境マップにしたものは失敗ではない
+                    skipped.append(l["name"])
+                continue
+            # 親を先に付ける（キーはワールドの行列で入れるので、親が動いても合う）
+            par = node_of(l.get("parent")) if l.get("parent") else None
+            if par is not None and l["type"] != "mesh":
+                n.parent = par
+            _place(n, l, pre)
+            made.append(n)
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません %s: %s\n%s" % (l.get("name"), e, traceback.format_exc()))
+            skipped.append(l.get("name"))
+    if made:
+        core.log("ライトを作りました（%s）: %d 個" % (target, len(made)))
+    if skipped:
+        core.notify("作れなかったライトがあります: %s" % ", ".join(str(s) for s in skipped[:5]), error=True)
+    return made
+
+
+def _hdr_map(path):
+    """HDRI のテクスチャ。Arnold の ai_image は色空間を拡張子で決める（.hdr / .exr は線形）。
+    Bitmaptexture は OCIO の既定で .hdr を sRGB として読むことがある（実測で 0.46 倍の暗さになった）"""
+    c = _get(rt, "ai_image")
+    if c is not None:
+        try:
+            m = c()
+            m.filename = path
+            return m
+        except Exception:
+            pass
+    return rt.Bitmaptexture(filename=path)
+
+
+def _ai_common(n, l):
+    from . import lights
+    # MAXtoA は useColor がオンだと Kelvin を無視する。色温度があるときは useColor をオフにして色は filter（常に掛かる）に入れる
+    if l.get("temperature"):
+        _setp(n, "useColor", False)
+        _setp(n, "useKelvin", True)
+        _setp(n, "kelvin", float(l["temperature"]))
+        _setp(n, "filter", _rgb(l["color"]))
+    else:
+        _setp(n, "useColor", True)
+        _setp(n, "useKelvin", False)
+        _setp(n, "color", _rgb(l["color"]))
+    _setp(n, "cast_shadows", bool(l.get("shadow", True)))
+    _setp(n, "Diffuse", float(l.get("diffuse", 1.0)))
+    _setp(n, "Specular", float(l.get("specular", 1.0)))
+    if l.get("color_samples"):
+        with pymxs.animate(True):
+            for t, c in l["color_samples"]:
+                with pymxs.attime(t):
+                    _setp(n, "filter" if l.get("temperature") else "color", _rgb(c))
+
+
+def _build(l, target, name, mpu):
+    import math
+    from . import lights
+    t = l["type"]
+    pre = None
+    if target == "arnold":
+        n = rt.Arnold_Light(name=name)
+        v = lights.arnold_values(l, mpu)
+        shp = {"rect": 3, "disk": 4, "cylinder": 5, "distant": 1, "dome": 6}.get(t)
+        if t == "sphere":
+            shp = 7 if l.get("ies") else (2 if l.get("spot") else 0)
+        n.shapeType = shp                 # 種類を先に（変えると露出・ノーマライズなどが初期値に戻る）
+        _setp(n, "exposure", v["exposure"])
+        _setp(n, "normalize", bool(v["normalize"]))
+        if t == "rect":
+            _setp(n, "quadX", 2.0 * l["width"] / mpu)
+            _setp(n, "quadY", 2.0 * l["height"] / mpu)
+        elif t == "disk":
+            _setp(n, "lightRadius", l["radius"] / mpu)
+        elif t == "cylinder":
+            _setp(n, "lightRadius", l["radius"] / mpu)
+            _setp(n, "height", l["length"] / mpu)
+            pre = _CYL_PRE
+        elif t == "sphere":
+            if l.get("ies"):
+                _setp(n, "filename", l["ies"]["file"])
+                _setp(n, "photometricRadius", float(l["ies"].get("radius") or 0.0) / mpu)
+            else:
+                _setp(n, "lightRadius", l["radius"] / mpu)
+            if l.get("spot"):
+                _setp(n, "Cone_Angle", 2.0 * float(l["spot"]["angle"]))
+                _setp(n, "penumbra_angle", float(l["spot"]["angle"]) * float(l["spot"].get("softness") or 0.0))
+        elif t == "distant":
+            _setp(n, "angle", float(l.get("angle") or 0.0))
+        elif t == "dome":
+            if l.get("texture"):
+                _setp(n, "texmap", _hdr_map(l["texture"]))
+                _setp(n, "useTexmap", True)
+            _setp(n, "format", 2)
+        # MAXtoA の色温度は輝度 = 1（UsdLux と同じ）なので、Maya の Arnold のような補正は要らない
+        _setp(n, "intensity", v["intensity"])
+        _key(n, "intensity", l, lambda q: lights.arnold_values(l, mpu, q)["intensity"])
+        if t in ("rect", "disk", "cylinder", "dome"):
+            _setp(n, "camera", 1.0 if l.get("camera", True) else 0.0)
+        _ai_common(n, l)
+        if t == "dome" and l.get("camera", True) and l.get("texture"):
+            _dome_background(l)
+        return n, pre
+    if target == "vray":
+        if t == "distant" and l.get("sun") and _get(rt, "VRaySun") is not None:
+            n = rt.VRaySun(name=name)
+            _setp(n, "intensity_multiplier", l["q"] / lights.SUN_E)
+            _key(n, "intensity_multiplier", l, lambda q: q / lights.SUN_E)
+            return n, None
+        if t == "sphere" and l.get("ies") and _get(rt, "VRayIES") is not None:
+            n = rt.VRayIES(name=name)
+            pk = l["ies"].get("peak") or lights.K_LM
+            _setp(n, "ies_file", l["ies"]["file"])
+            _setp(n, "multiplier", lights.j_of(l) * lights.K_LM / pk)
+            return n, None
+        if t in ("rect", "disk", "sphere", "dome", "cylinder") and not (t == "sphere" and (l.get("point") or l.get("spot"))):
+            n = rt.VRayLight(name=name)
+            _setp(n, "normalizeColor", 0)
+            if t == "dome":
+                n.type = 1
+                if l.get("texture"):
+                    _setp(n, "texmap", rt.Bitmaptexture(filename=l["texture"]))
+                    _setp(n, "texmap_on", True)
+            elif t == "sphere":
+                n.type = 2
+                _setp(n, "size0", l["radius"] / mpu)
+            elif t == "disk":
+                n.type = 4
+                _setp(n, "size0", l["radius"] / mpu)
+            else:
+                n.type = 0
+                w, h = (l["length"], math.pi * l["radius"]) if t == "cylinder" else (l["width"], l["height"])
+                _setp(n, "size0", w / 2.0 / mpu)
+                _setp(n, "size1", h / 2.0 / mpu)
+            _setp(n, "multiplier", l["q"])
+            _setp(n, "color", _rgb(lights.final_color(l)))
+            _setp(n, "invisible", not l.get("camera", True))
+            _setp(n, "doubleSided", bool(l.get("two_sided")))
+            _key(n, "multiplier", l, lambda q: q)
+            return n, None
+        # 点・スポット・平行光源は測光ライトで（V-Ray でもそのまま描ける）
+    return _build_photometric(l, name, mpu)
+
+
+def _env_bitmap(l):
+    """Dome の HDRI → 環境マップ用の Bitmaptexture（球の環境マッピング・強さ = q・向きを Skydome に合わせる）。
+    ai_image を環境マップにすると画面の座標で貼られる（実測）ので Bitmaptexture を使う"""
+    import math
+    im = rt.Bitmaptexture(filename=l["texture"])
+    try:
+        im.coords.mappingType = 1       # 環境
+        im.coords.mapping = 0           # 球
+    except Exception:
+        pass
+    try:
+        im.output.output_amount = float(l["q"])
+    except Exception:
+        pass
+    # 実測: 立てた Skydome（ローカル Y = ワールド Z）の Z まわりの角度 a に対し U のずらし = 0.5 + a/360 で同じ向き
+    try:
+        W = l["world"][0][1]
+        ang = math.degrees(math.atan2(W[0][1], W[0][0]))
+        im.coords.U_Offset = 0.5 + ang / 360.0
+    except Exception:
+        pass
+    return im
+
+
+def _dome_background(l):
+    """MAXtoA の Skydome はカメラに映らない（背景は 3ds Max の環境マップから取る。実測）。
+    カメラに見える Dome は、同じ HDRI を環境マップ（背景）にも入れ、環境マップの照明（env_ibl_enable）は切る
+    （照明は Skydome だけ。二重にならない）。向き: Skydome の上の軸まわりの回転を U のずらしで合わせる"""
+    import math
+    from . import lights
+    try:
+        im = _env_bitmap(l)
+        rt.environmentMap = im
+        rt.useEnvironmentMap = True
+        r = rt.renderers.current
+        if _get(r, "env_ibl_enable") is not None:
+            r.env_ibl_enable = False
+        core.log("3ds Max: Dome をカメラに見せるため、同じ HDRI を環境マップ（背景）にし、環境マップの照明はオフにしました")
+    except Exception as e:
+        core.log("3ds Max: Dome の背景を設定できません: %s" % e)
+
+
+def _build_photometric(l, name, mpu):
+    import math
+    from . import lights
+    t = l["type"]
+    if t == "distant":
+        n = rt.Directionallight(name=name)
+        n.multiplier = float(l["q"])
+        n.rgb = _rgb(lights.final_color(l))
+        _key(n, "multiplier", l, lambda q: q)
+        core.log("3ds Max: 平行光源 %s は標準の Directional ライトにします（測光ライトに平行光源が無いため）" % name)
+        return n, None
+    if t == "dome":
+        if l.get("texture"):
+            rt.environmentMap = _env_bitmap(l)
+            rt.useEnvironmentMap = True
+            core.log("3ds Max: Dome %s をレンダリングの環境マップにしました" % name)
+        return None, None
+    n = rt.Free_Light(name=name)
+    n.intensityType = 1
+    if t == "sphere" and l.get("ies"):
+        pk = l["ies"].get("peak") or lights.K_LM
+        n.type = rt.name("Free_Point")
+        n.distribution = 3
+        n.webFile = l["ies"]["file"]
+        fn = lambda q: lights.j_of(l, q) * MAX_LM * lights.K_LM / pk
+    elif t == "sphere" and (l.get("point") or not l.get("radius")):
+        n.type = rt.name("Free_Point")
+        fn = lambda q: lights.j_of(l, q) * MAX_LM
+    elif t == "sphere":
+        n.type = rt.name("Free_Sphere")
+        n.light_Radius = l["radius"] / mpu
+        fn = lambda q: lights.j_of(l, q) * MAX_LM
+    elif t == "disk":
+        n.type = rt.name("Free_Disc")
+        n.light_Radius = l["radius"] / mpu
+        fn = lambda q: q * math.pi * l["radius"] ** 2 * MAX_LM
+    elif t == "cylinder":
+        n.type = rt.name("Free_Cylinder")
+        n.light_length = l["length"] / mpu
+        n.light_Radius = l["radius"] / mpu
+        fn = lambda q: q * 2.0 * l["radius"] * l["length"] * MAX_LM
+    else:
+        n.type = rt.name("Free_Rectangle")
+        n.light_length = l["width"] / mpu
+        n.light_Width = l["height"] / mpu
+        fn = lambda q: q * l["width"] * l["height"] * MAX_LM * math.pi
+    if l.get("spot"):
+        inner, outer = lights.spot_inner_outer(l["spot"])
+        n.distribution = 2
+        n.hotspot = 2.0 * inner
+        n.falloff = max(2.0 * outer, 2.0 * inner + 0.5)
+    n.intensity = fn(l["q"])
+    _key(n, "intensity", l, fn)
+    if l.get("temperature"):
+        n.useKelvin = True
+        n.kelvin = float(l["temperature"])
+        n.rgbFilter = _rgb(l["color"])
+    else:
+        n.rgbFilter = _rgb(lights.final_color(l))
+    _setp(n, "castShadows", bool(l.get("shadow", True)))
+    return n, None
+
+
+def _mesh_light(l, target, node_of, name, mpu):
+    from . import lights
+    mn = node_of(l.get("mesh"))
+    if mn is None:
+        return None, None
+    if target == "arnold" or (target != "vray" and _get(rt, "Arnold_Light") is not None):
+        n = rt.Arnold_Light(name=name)
+        n.shapeType = 8
+        n.lightMesh = mn
+        _setp(n, "exposure", 0.0)
+        v = lights.arnold_values(l, mpu)
+        _setp(n, "normalize", False)
+        _setp(n, "exposure", v["exposure"])
+        _setp(n, "intensity", v["intensity"])
+        _setp(n, "camera", 1.0 if l.get("camera", True) else 0.0)
+        _key(n, "intensity", l, lambda q: lights.arnold_values(l, mpu, q)["intensity"])
+        _ai_common(n, l)
+        if not l.get("mesh_visible", True):
+            # 元のメッシュを見せない（Maya の Show Original Mesh オフ）: カメラ・反射・影のどれにも出さない
+            for k_ in ("primaryVisibility", "secondaryVisibility", "castShadows"):
+                try:
+                    setattr(mn, k_, False)
+                except Exception:
+                    pass
+        return n, None
+    if target == "vray" and _get(rt, "VRayLight") is not None:
+        n = rt.VRayLight(name=name)
+        n.type = 3
+        _setp(n, "mesh_source", mn)
+        _setp(n, "normalizeColor", 0)
+        _setp(n, "multiplier", l["q"])
+        return n, None
+    core.log("3ds Max: メッシュライト %s は Arnold か V-Ray のときだけ作れます" % name)
+    return None, None
+
+
 def export_usd(path, o):
     sel, nodes = _selected_nodes()
+    # メッシュライト（Arnold_Light のメッシュ）の形も書き出す
+    try:
+        hs = set(rt.getHandleByAnim(x) for x in nodes)
+        for n in list(nodes):
+            if _is_light_node(n) and str(rt.classOf(n)) == "Arnold_Light" and int(_get(n, "shapeType", 3)) == 8:
+                mn = _get(n, "lightMesh")
+                if mn is not None and rt.getHandleByAnim(mn) not in hs:
+                    nodes.append(mn)
+                    hs.add(rt.getHandleByAnim(mn))
+    except Exception as e:
+        core.log("メッシュライトの形を調べられません: %s" % e)
     bone_names = set()
     if o.get("rig"):
         # ボーン（BoneGeometry など）は Max の USD 書き出しでは形状（メッシュ）としても書かれる。
@@ -721,6 +1477,16 @@ def export_usd(path, o):
             _fix_skeleton_space(path)
         except Exception as e:
             core.log("スケルトンの位置を直せませんでした: %s" % e)
+    try:
+        specs = _collect_lights(nodes, o)
+        if specs:
+            # ライトは Max の USD 書き出しに任せず（eo.lights = False）、ストックの仕上げのあとに UsdLux で書く
+            o["light_specs"] = specs
+            o["light_src_up"] = "Z"
+            o["light_fps"] = float(rt.frameRate)
+    except Exception as e:
+        import traceback
+        core.log("ライトを読み取れません: %s\n%s" % (e, traceback.format_exc()))
     if bone_names:
         try:
             n = _remove_bone_shapes(path, bone_names)
@@ -1591,6 +2357,31 @@ def import_usd(path, mats, o):
             share_instances(new, o["instance_groups"])
         except Exception as e:
             core.log("インスタンスにできませんでした: %s" % e)
+    if o.get("lights"):
+        # Max の USD 読み込みが UsdLux から作ったライト（このツールが作り直すので要らない）を消す
+        try:
+            dup = [x for x in new if _is_light_node(x)]
+            # 無効にしたライトのプリム（Scope）も、空のヘルパーとして作られる
+            bp = _nodes_by_path(new)
+            for l in o["lights"]:
+                if l["type"] == "mesh":
+                    continue
+                x = bp.get(l["path"])
+                if x is not None and len(list(x.children)) == 0 and rt.superClassOf(x) == rt.helper:
+                    dup.append(x)
+            if dup:
+                hs = set(rt.getHandleByAnim(x) for x in dup)
+                new = [x for x in new if rt.getHandleByAnim(x) not in hs]
+                rt.delete(dup)
+        except Exception:
+            pass
+        try:
+            by_path = _nodes_by_path(new)
+            made = create_lights(o["lights"], o, new, lambda p_: _node_by_usd_path(by_path, p_))
+            new = new + [x for x in made if x is not None]
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません: %s\n%s" % (e, traceback.format_exc()))
     layer, prefix = None, ""
     if o.get("namespace"):
         ns = core.sanitize(o["namespace"])
@@ -1620,6 +2411,33 @@ def import_usd(path, mats, o):
     _LAST_PASTE = [rt.getHandleByAnim(x) for x in new]
     rt.redrawViews()
     return [x.name for x in new if x.parent is None]
+
+
+def _nodes_by_path(new):
+    """読み込んだノード: USD のパス（名前の並び）→ ノード"""
+    out = {}
+    for x in new:
+        names, p = [], x
+        while p is not None:
+            names.append(str(p.name))
+            p = p.parent
+        out["/" + "/".join(reversed(names))] = x
+    return out
+
+
+def _node_by_usd_path(by_path, usd_path):
+    if not usd_path:
+        return None
+    usd_path = str(usd_path)
+    if usd_path in by_path:
+        return by_path[usd_path]
+    # Max の読み込みは「Xform > メッシュ 1 つ」を 1 つのノードにすることがある: 親のパスでも探す
+    par = usd_path.rsplit("/", 1)[0]
+    if par and par in by_path:
+        return by_path[par]
+    tail = usd_path.rsplit("/", 1)[-1]
+    hits = [x for k, x in by_path.items() if k.rsplit("/", 1)[-1] == tail]
+    return hits[0] if len(hits) == 1 else None
 
 
 # --------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-# Stock Paste USD v3.2.0
+# Stock Paste USD v3.4.0
 
 起動中の DCC ツールの間で、**USD** を共通形式にしてモデルをコピー＆ペーストするツールです。
 貼り付け先では、マテリアルを **そのツールの標準ノード** と **正しいカラースペース** で組み直します。
@@ -15,6 +15,64 @@
 | Unity 2019.4 以降 | 対応（スキン・ボーン・ウェイト・ブレンドシェイプ付きで、ペーストもストックもできる） | lilToon が入っていれば lilToon（トゥーン用の設定済み）、無ければ URP Lit / HDRP Lit / Standard。テンプレートマテリアルを指定すると、それを複製してテクスチャを差し替え |
 
 ---
+
+## v3.4.0 の変更点（2026/12/12）: コンストレイン・IK で動くリグの焼き込み（Maya）
+
+コントローラー・コンストレイン・IK で動くキャラのリグを、**ジョイントの動きを毎フレーム焼き込んだ 1 つのスケルトン**としてストックします。
+Blender に貼ると、アーマチュア 1 つ＋スキン＋ボーンのアクション（キーを後から直せる）になり、Maya と同じ動きで再生されます。
+3ds Max・Unity など UsdSkel を読むツールにも同じストックを貼れます。
+
+- **使い方**: Maya でキャラの一番上のノード（例: `scene2_girl`）を選び、「リグ」と「モーション」をオンにしてストックします。
+  「焼込」は **自動** のままで構いません。
+  - **自動**: ジョイントのチェーンがグループの下で分かれているリグ（Maya USD だとスケルトンが何個にも分かれて壊れるもの）と、
+    ジョイント以外のインフルエンスを使うリグだけ焼き込みます。チェーンが 1 つの普通のリグは今までどおり（Maya USD のスケルトン）です。
+  - **常に**: スキンがあれば必ず焼き込みます（コントローラーを持っていかず、軽く確実にしたいとき）。
+  - **しない**: v3.3 と同じ書き出し。
+  - 「モーションのみ」も焼き込みで書くので、同じキャラを（動きなしでも）貼ったものに名前で付けられます。
+- **書き出すもの**: 評価したジョイントのワールド行列（毎フレーム）、bindPreMatrix のバインド、Orig の形、skinCluster のウェイト、
+  スキンの前のブレンドシェイプ（ウェイトの動きも）。スキンのない動くメッシュ（目・歯など）は 1 本のボーンに付けます。
+  コントローラー・ジョイント・コンストレインなどメッシュを含まないノードは書き出しません。
+- **確認の仕組み**: 書き出す前に、スキンで再現した形を Maya の結果とメッシュごとに比べ（最大 12 フレーム）、0.02 cm を超えて合わない
+  メッシュはそのメッシュだけ毎フレームの頂点（頂点キャッシュ）で書きます。理由の候補はログに出ます
+  （スキンのあとのデフォーマー、ポストデフォメーション＝タンジェント空間のブレンドシェイプ、デュアルクォータニオン、スキンのあとで頂点数が変わるもの など）。
+- **シーンは変えません**: 現在の時間・選択・Undo の履歴・「変更あり」の状態は元のままです（サンプリング中は Undo の記録と画面の更新を止めます）。
+- **確かめたこと**: 3 つのリグ（チェーンが 27 / 67 個に分かれたキャラ 2 体、Toto_rig）と合成テスト（cm / m のシーン）で、
+  Blender 5.2 / 4.2 に貼った頂点と Maya の頂点の差は最大 0.003 cm。
+- **制限**: 焼き込んだリグはコントローラーを持っていきません（ボーンのキーだけ）。頂点キャッシュになったメッシュはボーンでは直せません。
+  ブレンドシェイプの中間ターゲット（inbetween）は書き出しません。
+
+---
+
+## v3.3.0 の変更点（2026/12/12）: ライトに対応
+
+選んだライトもストックして、ほかのツールに貼ると、そのツール（とレンダラー）のライトとして同じような照明になります。
+ストックの USD には UsdLux（RectLight / DiskLight / SphereLight / DistantLight / DomeLight / CylinderLight、スポットと IES は ShapingAPI、
+メッシュライトは MeshLightAPI）で書くので、USD を直接読むツール（Nuke・Houdini の Solaris など）にもそのまま渡ります。
+IES と HDRI のファイルはテクスチャと同じようにストックに入れます。同じツール同士（Maya → Maya など）は元のノードと値のまま戻します。
+
+| 種類 | Maya（Arnold / V-Ray / 標準） | 3ds Max（Arnold / Photometric） | Blender | Unity | Unreal |
+|---|---|---|---|---|---|
+| 面光源（四角・円） | aiAreaLight / VRayLightRect / areaLight | Arnold_Light / Free_Area・Free_Disc | Area（Rectangle / Disk） | Rectangle / Disc（Built-in・URP はベイク専用） | RectLight（円は同じ面積の四角） |
+| 球・点 | pointLight（半径つき）/ VRayLightSphere | Arnold_Light / Free_Sphere・Free_Point | Point | Point | PointLight（Source Radius） |
+| スポット | spotLight | Arnold_Light / Free_Light（スポット配光） | Spot | Spot | SpotLight |
+| 平行光源（太陽） | directionalLight / VRaySun | Arnold_Light / Directional（Sun Positioner も読む） | Sun | Directional | DirectionalLight |
+| Dome（HDRI） | aiSkyDomeLight / VRayLightDome | Arnold_Light（背景は環境マップ）/ 環境マップ | World の Environment Texture（新しい World を作る） | Skybox/Panoramic（HDRP は HDRI Sky の Volume） | SkyLight（HDRI → Cubemap） |
+| IES | aiPhotometricLight / VRayLightIES | Arnold_Light / Free_Light（Web 配光） | Point + IES テクスチャ | 配光なしの Point（真下の強さ） | PointLight + IES プロファイル |
+| メッシュライト | aiMeshLight / VRayLightMesh | Arnold_Light（Mesh） | 発光マテリアル（片面・カメラから隠す設定も） | 作らない（ログに表示） | 作らない（ログに表示） |
+
+- **強さの単位**: UsdLux の意味（面光源・球 = 放射輝度、`intensity × 2^exposure`、normalize オフ）を基準に、各ツールの単位へ変換します。
+  Arnold の面光源は同じ意味（normalize オフ）、点・スポットは normalize オンで放射強度（シーン単位の長さで換算）。
+  Cycles は W（点・スポット = 4π·J、面光源 = π·面積·L）と W/m²（太陽 = 照度）。V-Ray は units（Image / Radiance / Luminance / W / lm）ごと。
+  Unity HDRP / Unreal / Max の Photometric は cd・nit・lux（UsdLux の値 × 683）、Unity の Built-in / URP は照度 ÷ π（拡散の式に π が無いため）
+- **確かめたこと**: Maya（Arnold）・Blender（Cycles）・3ds Max（Arnold）で同じシーンを同じカメラからレンダリングし、ライトごとの明るさの比が
+  0.995〜1.009（全体で Blender 1.001・Max 0.997）。Maya ⇄ Max ⇄ Blender の往復で値が変わらないこと。Unity（2022 / 6 URP / 6 HDRP）・
+  Unreal 5.7 では、作られたライトの種類・位置・向き・大きさ・強さが計算どおりであること
+- **Max の Dome**: 背景はレンダリングの環境マップに入れ、Arnold の「環境の IBL」はオフにします（二重に照らさないため。レンダリングの設定が変わります）
+- **未確認**: Houdini（ライセンスが無いため、hlight / envlight を作るコードは書いたが動かしていない）。3ds Max の V-Ray ライト（V-Ray for Max が無い）。
+  Unity・Unreal はレンダリングで見た目を比べていない（値の確認のみ）。特に Dome の HDRI の向き（Unity は Skybox のシェーダーの式から計算、
+  Unreal と HDRP は未確認）と、Unreal の IES の向き。V-Ray for Maya のライトの見た目（PLE はバッチレンダリングできない）
+- **制限**: Unity・Unreal のメッシュライト、Unity の IES 配光は作りません。ライトのアニメーションは Unity・Unreal・Houdini では最初のフレームだけです。
+  Nuke はストックの USD のライトをそのまま読みます（このツールでは変換しません）
 
 ## v3.2.0 の変更点（2026/12/09）: V-Ray のマテリアルに対応
 
@@ -175,7 +233,7 @@ Maya で「Untrusted Plugin Loading」の警告が出たら **Allow** を押し�
 - **3ds Max に入らない**: 一度も起動していない Max には入りません。Max を 1 回起動して閉じてから、もう一度インストールしてください。
 - **DCC が一覧に出ない**: 一度その DCC を起動して閉じてから、Setup を開き直してください（ユーザーフォルダができると見つかります）。
 - **手動で入れる**（PowerShell が使えない PC）: zip の中身を半角英数字だけのフォルダ（例: `C:\Tools\StockPasteUSD`）に置き、次を自分で作ります。
-  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.2.0 C:/Tools/StockPasteUSD/maya`
+  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.4.0 C:/Tools/StockPasteUSD/maya`
   - Blender: `blender\stock_paste_usd_addon` フォルダを Blender のアドオンとしてインストールし、中の `__init__.py` の `@INSTALL_DIR@` を `C:/Tools/StockPasteUSD` に書き換える
   - Nuke: `%USERPROFILE%\.nuke\menu.py` に `exec(open('C:/Tools/StockPasteUSD/nuke/stock_paste_usd_menu.py', encoding='utf-8').read())  # Stock Paste USD`
 

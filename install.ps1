@@ -121,7 +121,7 @@ Invoke-SpuStep 'maya' {
     $mayaWant = @(Get-WantVersions 'maya')
     $mayaAll = @(Get-SpuMayaVersions)
     $mayaInstalled = Test-SpuMayaInstalled
-    $modLine = "+ StockPasteUSD 3.2.0 $dstFwd/maya`r`n"
+    $modLine = "+ StockPasteUSD 3.4.0 $dstFwd/maya`r`n"
     $mayaShared = ($mayaWant -contains '*') -or ($mayaAll.Count -gt 0 -and @($mayaAll | Where-Object { $mayaWant -notcontains $_ }).Count -eq 0)
     $dirs = @(Get-SpuMayaAppDirs)
     if ($mayaWant.Count -eq 0) {

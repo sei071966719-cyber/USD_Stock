@@ -42,7 +42,7 @@ COMMANDS = {"stockUsdCopy": _make(_copy), "stockUsdPaste": _make(_paste), "stock
 
 
 def initializePlugin(obj):
-    plugin = om.MFnPlugin(obj, "StockPasteUSD", "3.2.0", "Any")
+    plugin = om.MFnPlugin(obj, "StockPasteUSD", "3.4.0", "Any")
     root = os.path.dirname(os.path.dirname(os.path.normpath(plugin.loadPath())))
     if root not in sys.path:
         sys.path.insert(0, root)

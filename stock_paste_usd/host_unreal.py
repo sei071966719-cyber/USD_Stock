@@ -926,6 +926,13 @@ def import_usd(path, mats, o):
                 seq.get_name(), seq.get_playback_start(), seq.get_playback_end(), seq.get_display_rate().numerator))
         except Exception as e:
             core.log("レベルシーケンスを置けません: %s" % e)
+    if o.get("lights"):
+        try:
+            create_lights(o["lights"], o, dest, name)
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません: %s\n%s" % (e, traceback.format_exc()))
+        tm.append(("lights", time.time()))
     new = [a for a in actor_sub.get_all_level_actors() if a.get_path_name() not in before]
     for a in new:
         if a.get_actor_label().startswith("stockPasteUSD_"):
@@ -935,6 +942,157 @@ def import_usd(path, mats, o):
     tm.append(("actors", time.time()))
     core.log("読み込みの内訳: " + " / ".join("%s %.2fs" % (tm[i][0], tm[i][1] - tm[i - 1][1]) for i in range(1, len(tm))))
     return [a.get_actor_label() for a in new] or [os.path.basename(p) for p in paths]
+
+
+# --------------------------------------------------------------------------------------
+# ライト（lights.read_lights の結果 → UE のライトのアクター）
+#   位置・向き: 貼り付け用の USD は Z-up・cm（up_and_mpu）。UE は Y が逆の左手系 → (x, -y, z)。
+#   UE のライトはアクターの +X を照らす（UsdLux は -Z）。面光源の幅はアクターの Y、高さは Z
+#   強さ（lights.unreal_values）: 点・スポット・面光源 = cd（Candelas）、平行光源 = lux、SkyLight = 倍率
+#   色: UE の light_color は「フィルター」（強さ × 色）。色温度は色に焼き込む（UE の色温度の正規化は UsdLux と違うため）
+# --------------------------------------------------------------------------------------
+def _ue_vec(v):
+    return unreal.Vector(float(v[0]), -float(v[1]), float(v[2]))
+
+
+def _light_rot(W):
+    fwd = _ue_vec([-W[2][0], -W[2][1], -W[2][2]])
+    up = _ue_vec(W[1][:3])
+    return unreal.MathLibrary.make_rot_from_xz(fwd, up)
+
+
+def _import_light_file(path, dest, sub):
+    if not path or not os.path.isfile(path):
+        return None
+    task = unreal.AssetImportTask()
+    task.filename = path.replace("\\", "/")
+    task.destination_path = dest + sub
+    task.automated = True
+    task.replace_existing = True
+    task.save = False
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    for p in task.imported_object_paths:
+        a = unreal.load_asset(p)
+        if a is not None:
+            return a
+    return None
+
+
+def _ue_color(comp, c):
+    """線形の色 → ライトの色（UE の light_color は sRGB の FColor。set_light_color が変換する）"""
+    try:
+        comp.set_light_color(c, True)
+    except Exception:
+        try:
+            comp.set_light_color(c)
+        except Exception:
+            pass
+
+
+def _set(comp, k, v):
+    try:
+        comp.set_editor_property(k, v)
+        return True
+    except Exception:
+        return False
+
+
+def create_lights(ls, o, dest, folder):
+    import math
+    from . import lights
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    made, skipped = [], []
+    for l in ls:
+        try:
+            t = l["type"]
+            W = l["world"][0][1]
+            pos = _ue_vec(W[3][:3])
+            rot = _light_rot(W)
+            v = lights.unreal_values(l)
+            col = lights.final_color(l)
+            m = max(col) or 1.0
+            col_n = unreal.LinearColor(col[0] / m, col[1] / m, col[2] / m, 1.0)
+            inten = float(v["intensity"]) * m
+            comp = None
+            if t == "mesh":
+                skipped.append(l["name"] + "（メッシュライトは未対応）")
+                continue
+            if t == "dome":
+                a = actor_sub.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 0))
+                comp = a.get_component_by_class(unreal.SkyLightComponent)
+                cube = _import_light_file(l.get("texture"), dest, "/Lights")
+                if isinstance(cube, unreal.TextureCube):
+                    _set(comp, "source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
+                    _set(comp, "cubemap", cube)
+                    # Dome の上の軸まわりの回転（UE の Y 反転で向きが逆になる）
+                    yaw = math.degrees(math.atan2(W[0][1], W[0][0]))
+                    _set(comp, "source_cubemap_angle", (-yaw) % 360.0)
+                else:
+                    core.log("Unreal: HDRI を TextureCube にできません: %s" % l.get("texture"))
+                _set(comp, "intensity", float(l["q"]))
+                _ue_color(comp, col_n)
+                comp.recapture_sky()
+            elif t == "distant":
+                a = actor_sub.spawn_actor_from_class(unreal.DirectionalLight, pos, rot)
+                comp = a.get_component_by_class(unreal.DirectionalLightComponent)
+                _set(comp, "intensity", inten)
+                _set(comp, "light_source_angle", float(l.get("angle") or 0.0))
+            elif t in ("rect", "disk", "cylinder"):
+                a = actor_sub.spawn_actor_from_class(unreal.RectLight, pos, rot)
+                comp = a.get_component_by_class(unreal.RectLightComponent)
+                if t == "rect":
+                    w, h = l["width"], l["height"]
+                else:
+                    # UE の RectLight は四角だけ: 同じ面積の正方形にする（強さ cd は面積で決まるので同じ）
+                    w = h = math.sqrt(lights.area_m2(l))
+                _set(comp, "source_width", w * 100.0)
+                _set(comp, "source_height", h * 100.0)
+                _set(comp, "intensity_units", unreal.LightUnits.CANDELAS)
+                _set(comp, "intensity", inten)
+                if t != "rect":
+                    core.log("Unreal: %s（%s）は同じ面積の四角形のライトにします" % (l["name"], t))
+            else:
+                cls_ = unreal.SpotLight if l.get("spot") else unreal.PointLight
+                a = actor_sub.spawn_actor_from_class(cls_, pos, rot)
+                comp = a.get_component_by_class(unreal.SpotLightComponent if l.get("spot") else unreal.PointLightComponent)
+                _set(comp, "intensity_units", unreal.LightUnits.CANDELAS)
+                _set(comp, "intensity", inten)
+                _set(comp, "source_radius", float(l.get("radius") or 0.0) * 100.0)
+                # 距離による減衰の打ち切り（既定 1000cm では遠くが急に暗くなる）は物理どおり（逆二乗）に近くなるよう広げる
+                _set(comp, "attenuation_radius", max(float(comp.get_editor_property("attenuation_radius")), 100000.0))
+                if l.get("spot"):
+                    inner, outer = lights.spot_inner_outer(l["spot"])
+                    _set(comp, "outer_cone_angle", float(outer))
+                    _set(comp, "inner_cone_angle", float(inner))
+                if l.get("ies"):
+                    prof = _import_light_file(l["ies"]["file"], dest, "/Lights")
+                    if prof is not None:
+                        _set(comp, "ies_texture", prof)
+                        _set(comp, "use_ies_brightness", False)     # 強さは cd（ファイルの最大 = 1 に直した形に掛ける）
+            if comp is None:
+                continue
+            if t != "dome":
+                _ue_color(comp, col_n)
+                _set(comp, "cast_shadows", bool(l.get("shadow", True)))
+                _set(comp, "diffuse_scale", float(l.get("diffuse", 1.0)))
+                _set(comp, "specular_scale", float(l.get("specular", 1.0)))
+                if t != "distant":
+                    _set(comp, "attenuation_radius", max(float(comp.get_editor_property("attenuation_radius")), 100000.0))
+            a.set_actor_label(l["name"])
+            try:
+                a.set_folder_path(folder)
+            except Exception:
+                pass
+            made.append(a)
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません %s: %s\n%s" % (l.get("name"), e, traceback.format_exc()))
+            skipped.append(l.get("name"))
+    if made:
+        core.log("ライトを作りました: %d 個" % len(made))
+    if skipped:
+        core.notify("作れなかったライト: %s" % ", ".join(str(s) for s in skipped[:5]), error=True)
+    return made
 
 
 # --------------------------------------------------------------------------------------

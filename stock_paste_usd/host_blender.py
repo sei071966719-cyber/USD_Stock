@@ -951,6 +951,16 @@ def _export2(path, o, objs):
         _write_track(path, o, objs)
     except Exception as e:
         core.log("カメラ・ロケーターを書けません: %s" % e)
+    try:
+        # ライトは Blender の USD 書き出しに任せず（export_lights=False）、ストックの仕上げのあとに UsdLux で書く
+        specs = _collect_lights(list(objs), o)
+        if specs:
+            o["light_specs"] = specs
+            o["light_src_up"] = "Z"
+            o["light_fps"] = scene_fps()
+    except Exception as e:
+        import traceback
+        core.log("ライトを読み取れません: %s\n%s" % (e, traceback.format_exc()))
     mats = {}
     if o.get("materials"):
         for ob in objs:
@@ -968,6 +978,753 @@ def _export2(path, o, objs):
                 if cm:
                     mats[key] = cm
     return mats
+
+
+# --------------------------------------------------------------------------------------
+# ライト（ストック: Blender のライト・World の環境テクスチャ・発光だけのメッシュ → 共通の形。ペースト: その逆）
+# --------------------------------------------------------------------------------------
+# Blender の World の正距円筒（Environment Texture）と UsdLux の Dome の向きの違い:
+#   Blender: 画像の中央（u=0.5）が +X、u=0.25 が +Y、上が +Z（実測: _test/lights/dome_blender）
+#   UsdLux:  Dome のローカルで u=0.5 が +Z、u=0.25 が +X、上が +Y（Arnold の実測も同じ: dome_arnold）
+# → Blender の World = ローカルの X → ワールドの Y、Y → Z、Z → X に回した Dome（行ベクトル形式の行列 _WORLD_B）
+_WORLD_B = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+_LIGHT_PROPS = ("type", "energy", "color", "shadow_soft_size", "spot_size", "spot_blend", "show_cone", "shape", "size",
+                "size_y", "angle", "use_shadow", "diffuse_factor", "specular_factor", "volume_factor",
+                "transmission_factor", "exposure", "normalize", "use_temperature", "temperature", "spread",
+                "use_soft_falloff", "use_nodes", "cycles.max_bounces", "cycles.cast_shadow", "cycles.use_multiple_importance_sampling",
+                "cycles.is_caustics_light", "shadow_jitter_overblur", "use_shadow_jitter")
+_OBJ_VIS = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter",
+            "visible_shadow")
+
+
+def _rowmat(M, mpu=1.0, ortho=True):
+    """Blender の行列（列ベクトル形式）→ 行ベクトル形式の 4x4（移動は × mpu、スケールは外す）。戻り値: (行列, スケール[3])"""
+    W = [[float(M[j][i]) for j in range(4)] for i in range(4)]
+    s = [math.sqrt(sum(W[i][j] ** 2 for j in range(3))) for i in range(3)]
+    if ortho:
+        for i in range(3):
+            for j in range(3):
+                W[i][j] /= (s[i] or 1.0)
+    for j in range(3):
+        W[3][j] *= mpu
+    return W, s
+
+
+def _chain(ob):
+    c, p = [], ob
+    while p is not None:
+        c.insert(0, p.name)
+        p = p.parent
+    return c
+
+
+def _rna_dump(idb, props):
+    out = {}
+    for k in props:
+        tgt, kk = idb, k
+        if "." in k:
+            a, kk = k.split(".", 1)
+            tgt = getattr(idb, a, None)
+        if tgt is None or not hasattr(tgt, kk):
+            continue
+        v = _rna_value(getattr(tgt, kk))
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def _rna_load(idb, d):
+    for k, v in d.items():
+        tgt, kk = idb, k
+        if "." in k:
+            a, kk = k.split(".", 1)
+            tgt = getattr(idb, a, None)
+        try:
+            if tgt is not None and hasattr(tgt, kk):
+                setattr(tgt, kk, v)
+        except Exception:
+            pass
+
+
+def _light_tree_ies(ld):
+    """ライトのノードの IES テクスチャ: (ファイル, IES ノードの Strength, ノード) / なければ None"""
+    nt = getattr(ld, "node_tree", None)
+    if not getattr(ld, "use_nodes", False) or nt is None:
+        return None
+    for n in nt.nodes:
+        if n.type == "TEX_IES" and any(o.is_linked for o in n.outputs):
+            f = bpy.path.abspath(n.filepath) if n.mode == "EXTERNAL" else ""
+            if not f and n.ies is not None:
+                f = ""                         # テキストブロックの IES は書き出しで一時ファイルにする
+                try:
+                    d = os.path.join(core.temp_dir(), "blender_ies")
+                    os.makedirs(d, exist_ok=True)
+                    f = os.path.join(d, core.sanitize(n.ies.name) + ".ies")
+                    with open(f, "w") as fh:
+                        fh.write(n.ies.as_string())
+                except Exception:
+                    f = ""
+            st = n.inputs.get("Strength")
+            return (f.replace("\\", "/"), float(st.default_value) if st is not None and not st.is_linked else 1.0, n)
+    return None
+
+
+def _emission_of(mat):
+    """発光だけのマテリアル（出力の Surface に Emission がつながっている）: (色, 強さ) / ちがえば None"""
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
+        return None
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None) or \
+        next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if out is None or not out.inputs["Surface"].is_linked:
+        return None
+    p = _emission_parts(out.inputs["Surface"].links[0].from_node)
+    if p is None:
+        return None
+    n = p["em"]
+    c, s = n.inputs["Color"], n.inputs["Strength"]
+    return ([float(x) for x in c.default_value[:3]] if not c.is_linked else [1.0, 1.0, 1.0],
+            float(s.default_value) if not s.is_linked else 1.0)
+
+
+def _emission_parts(n):
+    """このツールが作る発光の形をたどる（_emission_material）:
+      カメラに見せない: Mix(Light Path の Is Camera Ray, 光, カメラ用)
+      片面:             Mix(Geometry の Backfacing, 表, 裏)
+      元のメッシュを見せない: Add(Emission, Transparent)
+    戻り値: {'em','cam_hidden','one_sided','mesh_hidden'} / 発光でなければ None"""
+    r = {"em": None, "cam_hidden": False, "one_sided": False, "mesh_hidden": False}
+
+    def fac_from(m, ntype, sock):
+        return m.type == "MIX_SHADER" and m.inputs[0].is_linked and m.inputs[0].links[0].from_node.type == ntype \
+            and m.inputs[0].links[0].from_socket.name == sock and m.inputs[1].is_linked
+    if fac_from(n, "LIGHT_PATH", "Is Camera Ray"):
+        r["cam_hidden"] = True
+        n = n.inputs[1].links[0].from_node
+    if fac_from(n, "NEW_GEOMETRY", "Backfacing"):
+        r["one_sided"] = True
+        n = n.inputs[1].links[0].from_node
+    if n.type == "ADD_SHADER":
+        a = [i.links[0].from_node for i in n.inputs if i.is_linked]
+        ems = [x for x in a if x.type == "EMISSION"]
+        if len(a) == 2 and len(ems) == 1 and any(x.type == "BSDF_TRANSPARENT" for x in a):
+            r["mesh_hidden"] = True
+            n = ems[0]
+    if n.type != "EMISSION":
+        return None
+    r["em"] = n
+    return r
+
+
+def _world_env(world):
+    """World の環境テクスチャ: {'texture','strength','color','rot'(3x3 列ベクトル形式),'bg','env','map'} / なければ None"""
+    if world is None or not world.use_nodes or world.node_tree is None:
+        return None
+    nt = world.node_tree
+    out = next((n for n in nt.nodes if n.type == "OUTPUT_WORLD" and n.is_active_output), None) or \
+        next((n for n in nt.nodes if n.type == "OUTPUT_WORLD"), None)
+    if out is None or not out.inputs["Surface"].is_linked:
+        return None
+    bg = out.inputs["Surface"].links[0].from_node
+    if bg.type != "BACKGROUND":
+        return None
+    col = bg.inputs["Color"]
+    env, mp = None, None
+    if col.is_linked and col.links[0].from_node.type == "TEX_ENVIRONMENT":
+        env = col.links[0].from_node
+        v = env.inputs["Vector"]
+        if v.is_linked and v.links[0].from_node.type == "MAPPING":
+            mp = v.links[0].from_node
+    if env is None or env.image is None:
+        return None
+    from mathutils import Euler
+    rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    if mp is not None and getattr(mp, "vector_type", "POINT") in ("POINT", "TEXTURE"):
+        r = mp.inputs["Rotation"].default_value
+        R = Euler((r[0], r[1], r[2]), "XYZ").to_matrix()
+        if mp.vector_type == "TEXTURE":
+            R = R.inverted()
+        rot = [[float(R[i][j]) for j in range(3)] for i in range(3)]
+    st = bg.inputs["Strength"]
+    return {"texture": _image_path(env.image).replace("\\", "/"), "strength": float(st.default_value),
+            "color": [1.0, 1.0, 1.0], "rot": rot, "bg": bg, "env": env, "map": mp}
+
+
+def _dome_world_matrix(rot):
+    """環境テクスチャの回転（列ベクトル形式の R）→ Dome のワールドの行列（行ベクトル形式）: W = B · R"""
+    B = _WORLD_B
+    W3 = [[sum(B[i][k] * rot[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    return [W3[0] + [0.0], W3[1] + [0.0], W3[2] + [0.0], [0.0, 0.0, 0.0, 1.0]]
+
+
+def _collect_lights(objs, o):
+    """選んだもの → lights.new_spec のリスト"""
+    from . import lights
+    sc = bpy.context.scene
+    mpu = up_and_mpu()[1]
+    lts = [ob for ob in objs if ob.type == "LIGHT"]
+    emit = []
+    for ob in objs:
+        if ob.type == "MESH" and ob.material_slots:
+            em = [_emission_of(s.material) for s in ob.material_slots]
+            if em and all(e is not None for e in em):
+                emit.append((ob, em[0]))
+    env = _world_env(sc.world) if lts else None      # World は、ライトを選んでいるときだけ一緒にストックする
+    if not lts and not emit and not env:
+        return []
+
+    def anim_of(idb):
+        ad = getattr(idb, "animation_data", None)
+        return bool(ad and (ad.action or len(ad.drivers)))
+    anim = bool(o.get("animation")) and (
+        _is_animated(lts + [e[0] for e in emit]) or any(anim_of(ob.data) for ob in lts)
+        or (env is not None and anim_of(sc.world.node_tree)))
+    frames = list(range(sc.frame_start, sc.frame_end + 1)) if anim else [sc.frame_current]
+    ie = lights.cycles_ies_factor()
+    specs = {}
+    cur = sc.frame_current
+    try:
+        for f in frames:
+            if anim:
+                sc.frame_set(f)
+            for ob in lts:
+                ld = ob.data
+                W, s = _rowmat(ob.matrix_world, mpu)
+                ex = float(getattr(ld, "exposure", 0.0) or 0.0)
+                P = float(ld.energy) * 2.0 ** ex
+                sp = specs.get(ob.name)
+                if sp is None:
+                    sp = specs[ob.name] = lights.new_spec(ob.name, _chain(ob), "sphere", source="blender_" + ld.type.lower())
+                    sp["exposure"] = ex
+                    sp["shadow"] = bool(getattr(ld, "use_shadow", True))
+                    sp["diffuse"] = float(getattr(ld, "diffuse_factor", 1.0))
+                    sp["specular"] = float(getattr(ld, "specular_factor", 1.0))
+                    sp["camera"] = bool(getattr(ob, "visible_camera", False)) if ld.type == "AREA" else False
+                    if getattr(ld, "use_temperature", False):
+                        sp["temperature"] = float(ld.temperature)
+                    nat = {"app": "blender", "kind": "light", "props": _rna_dump(ld, _LIGHT_PROPS),
+                           "obj": _rna_dump(ob, _OBJ_VIS), "files": []}
+                    if getattr(ld, "use_nodes", False) and ld.node_tree is not None:
+                        gr = {}
+                        nat["tree"] = _dump_tree(ld.node_tree, nat["files"], gr)
+                        nat["groups"] = gr
+                        if _light_tree_ies(ld):
+                            nat["ies_k"] = ie        # Blender の版で IES の明るさが違う（貼るときに合わせる）
+                        for n in ld.node_tree.nodes:
+                            if n.type == "TEX_IES" and n.mode == "EXTERNAL" and n.filepath:
+                                nat["files"].append({"node": n.name, "path": bpy.path.abspath(n.filepath).replace("\\", "/"),
+                                                     "ies": True})
+                    sp["native"] = nat
+                q = P
+                norm = bool(getattr(ld, "normalize", True))
+                if ld.type in ("POINT", "SPOT"):
+                    r = float(ld.shadow_soft_size) * (s[0] + s[1] + s[2]) / 3.0
+                    ies = _light_tree_ies(ld)
+                    if ies and ies[0]:
+                        pk = lights.ies_peak(ies[0]) or lights.K_LM
+                        sp.update(point=True, radius=0.0, ies={"file": ies[0], "radius": r})
+                        q = lights.cycles_to_q("ies", P * ies[1], ies_peak_cd=pk)
+                    elif r > 0:
+                        sp.update(point=False, radius=r)
+                        q = lights.cycles_to_q("sphere", P, radius_m=r)
+                    else:
+                        sp.update(point=True, radius=0.0)
+                        q = lights.cycles_to_q("point", P)
+                    if ld.type == "SPOT":
+                        sp["spot"] = lights.spot_from_blender(ld.spot_size, ld.spot_blend)
+                elif ld.type == "SUN":
+                    sp.update(type="distant", angle=math.degrees(float(ld.angle)))
+                    q = P
+                else:
+                    shp = ld.shape
+                    if shp in ("DISK", "ELLIPSE"):
+                        rx, ry = float(ld.size) * s[0] / 2.0, float(ld.size_y if shp == "ELLIPSE" else ld.size) * s[1] / 2.0
+                        r = math.sqrt(rx * ry)
+                        sp.update(type="disk", radius=r)
+                        a = math.pi * r * r
+                    else:
+                        w = float(ld.size) * s[0]
+                        h = float(ld.size_y if shp == "RECTANGLE" else ld.size) * s[1]
+                        sp.update(type="rect", width=w, height=h)
+                        a = w * h
+                    q = lights.cycles_to_q("rect", P, area_m2_=a if norm else 1.0)
+                    # 面光源の「広がり」（spread）は UsdLux に無いので、元のノードの設定でだけ戻る
+                sp["samples"].append({"t": f if anim else None, "world": W, "q": q,
+                                      "color": [float(x) for x in ld.color[:3]]})
+            for ob, em in emit:
+                key = "emit:" + ob.name
+                sp = specs.get(key)
+                if sp is None:
+                    sp = specs[key] = lights.new_spec(ob.name + "_light", _chain(ob) + ["light"], "mesh",
+                                                      mesh_chain=_chain(ob), source="blender_emission")
+                    m0 = ob.material_slots[0].material
+                    o0 = next((n for n in m0.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None) if m0 and m0.node_tree else None
+                    parts = _emission_parts(o0.inputs["Surface"].links[0].from_node) \
+                        if o0 is not None and o0.inputs["Surface"].is_linked else None
+                    parts = parts or {"cam_hidden": False, "one_sided": False, "mesh_hidden": False}
+                    sp["camera"] = bool(getattr(ob, "visible_camera", True)) and not parts["cam_hidden"]
+                    sp["mesh_visible"] = not parts["mesh_hidden"]
+                    # Cycles の発光は両面から出る（このツールが片面にしたものを除く）
+                    sp["two_sided"] = not parts["one_sided"]
+                e2 = _emission_of(ob.material_slots[0].material) if anim else em
+                W, _s = _rowmat(ob.matrix_world, mpu)
+                sp["samples"].append({"t": f if anim else None, "world": W, "q": e2[1], "color": e2[0]})
+            if env:
+                sp = specs.get("world")
+                if sp is None:
+                    nat = {"app": "blender", "kind": "world", "files": []}
+                    gr = {}
+                    nat["tree"] = _dump_tree(sc.world.node_tree, nat["files"], gr)
+                    nat["groups"] = gr
+                    nat["props"] = {"cycles_visibility.camera": bool(getattr(getattr(sc.world, "cycles_visibility", None), "camera", True))}
+                    sp = specs["world"] = lights.new_spec(core.sanitize(sc.world.name) or "World", [core.sanitize(sc.world.name) or "World"],
+                                                          "dome", texture=env["texture"], source="blender_world", native=nat)
+                    sp["camera"] = nat["props"]["cycles_visibility.camera"]
+                e2 = _world_env(sc.world) if anim else env
+                sp["samples"].append({"t": f if anim else None, "world": _dome_world_matrix(e2["rot"]),
+                                      "q": e2["strength"], "color": [1.0, 1.0, 1.0]})
+    finally:
+        if anim:
+            sc.frame_set(cur)
+    out = []
+    for sp in specs.values():
+        sp["q"], sp["color"] = sp["samples"][0]["q"], sp["samples"][0]["color"]
+        out.append(sp)
+    return out
+
+
+# ---- 貼り付け ----
+def _obj_by_path(new):
+    """読み込んだオブジェクト: USD のパス → オブジェクト（「Xform > メッシュ 1 つ」は 1 つのオブジェクト）"""
+    out = {}
+    for ob in new:
+        names, p = [], ob
+        while p is not None:
+            names.append(_DUP_SUFFIX.sub("", p.name))
+            p = p.parent
+        out["/" + "/".join(reversed(names))] = ob
+    return out
+
+
+def _set_world_keys(ob, l, mpu_scene, frames_fn=None):
+    """USD のワールド行列（ステージ = シーンの単位）→ matrix_world。動くものは毎サンプルのキー"""
+    from mathutils import Matrix
+    sc = bpy.context.scene
+    smps = l["world"]
+    anim = len(smps) > 1
+    ob.rotation_mode = "XYZ"
+    cur = sc.frame_current
+    try:
+        for t, W in smps:
+            M = Matrix([[W[c][r] for c in range(4)] for r in range(4)])
+            if anim:
+                fr = int(math.floor(t))
+                sc.frame_set(fr, subframe=float(t) - fr)
+            ob.matrix_world = M
+            if anim:
+                ob.keyframe_insert("location", frame=t)
+                ob.keyframe_insert("rotation_euler", frame=t)
+    finally:
+        if anim:
+            sc.frame_set(cur)
+
+
+def _key_prop(idb, attr, l, fn, owner=None):
+    """強さ（q のサンプル）のアニメーション → キー"""
+    if not l.get("q_samples"):
+        return
+    for t, q in l["q_samples"]:
+        try:
+            setattr(idb, attr, fn(q))
+            (owner or idb).keyframe_insert(attr if owner is None else attr, frame=t)
+        except Exception:
+            pass
+
+
+def _restore_light_tree(ld, nat):
+    images = {}
+    for F in nat.get("files") or []:
+        if F.get("ies"):
+            continue
+        p = F.get("resolved") or F.get("path")
+        try:
+            images[F["node"]] = bpy.data.images.load(p, check_existing=True)
+        except Exception:
+            pass
+    ld.use_nodes = True
+    ok = _restore_tree(ld.node_tree, nat["tree"], images, {}, nat.get("groups") or {})
+    for F in nat.get("files") or []:
+        if F.get("ies"):
+            n = ld.node_tree.nodes.get(F["node"])
+            if n is not None:
+                n.mode = "EXTERNAL"
+                n.filepath = F.get("resolved") or F.get("path") or ""
+    return ok
+
+
+def create_lights(ls, o, new):
+    """read_lights の結果 → Blender のライト・World・発光マテリアル。作ったオブジェクトを new に足す"""
+    from . import lights
+    sc = bpy.context.scene
+    by_path = _obj_by_path(new)
+    col = sc.collection
+    native = o.get("native_materials", True)
+    ie = lights.cycles_ies_factor()
+    made, skipped = 0, []
+    for l in ls:
+        try:
+            nat = l.get("native") or {}
+            nat_ok = native and nat.get("app") == "blender"
+            t = l["type"]
+            if t == "dome":
+                _make_world(l, nat if nat_ok and nat.get("kind") == "world" else None)
+                made += 1
+                continue
+            if t == "mesh":
+                ob = by_path.get(l["mesh"]) or by_path.get(l["mesh"].rsplit("/", 1)[0])
+                if ob is None or ob.type != "MESH":
+                    skipped.append(l["name"])
+                    continue
+                if nat_ok or l.get("source") == "blender_emission" and native:
+                    made += 1           # Blender の発光マテリアルは、マテリアルの方で元どおりに戻っている
+                    continue
+                _emission_material(ob, l)
+                made += 1
+                continue
+            name = l["name"]
+            if t == "distant":
+                ld = bpy.data.lights.new(name, "SUN")
+            elif t == "sphere":
+                ld = bpy.data.lights.new(name, "SPOT" if l.get("spot") else "POINT")
+            else:
+                ld = bpy.data.lights.new(name, "AREA")
+            ob = bpy.data.objects.new(name, ld)
+            col.objects.link(ob)
+            par = by_path.get(l["parent"]) if l.get("parent") else None
+            if par is not None:
+                ob.parent = par
+            if nat_ok and nat.get("kind") == "light":
+                if nat["props"].get("type") and nat["props"]["type"] != ld.type:
+                    ld.type = nat["props"]["type"]
+                _rna_load(ld, nat["props"])
+                _rna_load(ob, nat.get("obj") or {})
+                if nat.get("tree"):
+                    _restore_light_tree(ld, nat)
+                    if nat.get("ies_k") and abs(float(nat["ies_k"]) - ie) > 1e-9:
+                        ld.energy = float(ld.energy) * float(nat["ies_k"]) / ie
+                # 新しい版の設定（色温度・露出・ノーマライズ）が、貼る側の版に無いとき: 色と強さに入れる
+                pr = nat["props"]
+                if pr.get("use_temperature") and not hasattr(ld, "use_temperature"):
+                    ld.color = lights.final_color({"color": pr.get("color") or [1, 1, 1], "temperature": pr.get("temperature")})
+                if pr.get("exposure") and not hasattr(ld, "exposure"):
+                    ld.energy = float(ld.energy) * 2.0 ** float(pr["exposure"])
+                if pr.get("normalize") is False and not hasattr(ld, "normalize") and ld.type == "AREA":
+                    m_ = up_and_mpu()[1] or 1.0
+                    ld.energy = float(ld.energy) * lights.area_m2(l) / (m_ * m_)
+                _set_world_keys(ob, l, None)
+                if l.get("q_samples"):
+                    ex = 2.0 ** float(getattr(ld, "exposure", 0.0) or 0.0)
+                    e0 = float(ld.energy)          # 版の違いを合わせた後の値
+                    q0 = l["q"] or 1.0
+                    for tt, q in l["q_samples"]:
+                        ld.energy = e0 * q / q0
+                        ld.keyframe_insert("energy", frame=tt)
+                if l.get("color_samples"):
+                    for tt, c in l["color_samples"]:
+                        ld.color = c
+                        ld.keyframe_insert("color", frame=tt)
+                new.append(ob)
+                made += 1
+                continue
+            _fill_light(ld, ob, l, ie)
+            _set_world_keys(ob, l, None)
+            new.append(ob)
+            made += 1
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません %s: %s\n%s" % (l.get("name"), e, traceback.format_exc()))
+            skipped.append(l.get("name"))
+    if made:
+        core.log("ライトを作りました: %d 個" % made)
+    if skipped:
+        core.notify("作れなかったライトがあります: %s" % ", ".join(str(s) for s in skipped[:5]), error=True)
+    return made
+
+
+def _fill_light(ld, ob, l, ie):
+    from . import lights
+    t = l["type"]
+    e = float(l.get("exposure") or 0.0)
+    has_ex = hasattr(ld, "exposure")
+    k = 2.0 ** e if has_ex else 1.0
+    if has_ex:
+        ld.exposure = e
+    if l.get("temperature") and hasattr(ld, "use_temperature"):
+        ld.use_temperature = True
+        ld.temperature = float(l["temperature"])
+        ld.color = l["color"]
+    else:
+        ld.color = lights.final_color(l)
+    ld.use_shadow = bool(l.get("shadow", True))
+    for a, v in (("diffuse_factor", l.get("diffuse", 1.0)), ("specular_factor", l.get("specular", 1.0))):
+        if hasattr(ld, a):
+            setattr(ld, a, float(v))
+    if t == "distant":
+        ld.angle = math.radians(float(l.get("angle") or 0.0))
+    elif t == "sphere":
+        ld.shadow_soft_size = float(l.get("radius") or 0.0) / (up_and_mpu()[1] or 1.0)
+        if l.get("spot"):
+            ld.spot_size, ld.spot_blend = lights.spot_to_blender(l["spot"])
+        if l.get("ies"):
+            ld.use_nodes = True
+            nt = ld.node_tree
+            em = next((n for n in nt.nodes if n.type == "EMISSION"), None)
+            if em is not None:
+                ies = nt.nodes.new("ShaderNodeTexIES")
+                ies.mode = "EXTERNAL"
+                ies.filepath = l["ies"]["file"]
+                ies.location = (em.location[0] - 250, em.location[1] - 150)
+                nt.links.new(ies.outputs[0], em.inputs["Strength"])
+    else:
+        m = up_and_mpu()[1] or 1.0
+        if t == "disk":
+            ld.shape = "DISK"
+            ld.size = 2.0 * float(l["radius"]) / m
+        elif t == "cylinder":
+            ld.shape = "RECTANGLE"
+            ld.size, ld.size_y = float(l["length"]) / m, math.pi * float(l["radius"]) / m
+            core.log("Blender: 円柱のライト %s は同じ面積の四角形にします" % l["name"])
+        else:
+            ld.shape = "RECTANGLE"
+            ld.size, ld.size_y = float(l["width"]) / m, float(l["height"]) / m
+        if hasattr(ld, "normalize"):
+            ld.normalize = True
+        if hasattr(ob, "visible_camera"):
+            ob.visible_camera = bool(l.get("camera", True))
+    ld.energy = lights.cycles_values(l)["energy"] / k
+    if l.get("q_samples"):
+        for tt, q in l["q_samples"]:
+            ld.energy = lights.cycles_values(l, q)["energy"] / k
+            ld.keyframe_insert("energy", frame=tt)
+    if l.get("color_samples"):
+        for tt, c in l["color_samples"]:
+            ld.color = c if (l.get("temperature") and hasattr(ld, "use_temperature")) else lights.final_color(l, c)
+            ld.keyframe_insert("color", frame=tt)
+
+
+def _emission_material(ob, l):
+    """メッシュライト → 発光のマテリアル。カメラに光を見せないライト（Arnold の Light Visible オフなど）は、
+    カメラの光線では元のマテリアル（元のメッシュを見せないなら透明）、それ以外の光線では発光にする"""
+    from . import lights
+    hide_light = not l.get("camera", True)
+    show_mesh = l.get("mesh_visible", True)
+    olds = [s.material for s in ob.material_slots] or [None]
+    made = {}
+    for i, old in enumerate(olds):
+        key = old.name if old is not None else None
+        if key in made:
+            m = made[key]
+        else:
+            m = bpy.data.materials.new(((old.name if old else ob.name) + "_light")[:60])
+            m.use_nodes = True
+            nt = m.node_tree
+            nt.nodes.clear()
+            out = nt.nodes.new("ShaderNodeOutputMaterial")
+            em = nt.nodes.new("ShaderNodeEmission")
+            em.location = (-450, 200)
+            em.inputs["Color"].default_value = list(lights.final_color(l)) + [1.0]
+            em.inputs["Strength"].default_value = float(l["q"])
+            for tt, q in l.get("q_samples") or []:
+                em.inputs["Strength"].default_value = float(q)
+                em.inputs["Strength"].keyframe_insert("default_value", frame=tt)
+            light_out = em.outputs[0]
+            if not show_mesh:
+                # 元のメッシュを見せない（Arnold の Show Original Mesh オフ）: 光は出すが、ほかの光は通す
+                add = nt.nodes.new("ShaderNodeAddShader")
+                add.location = (-300, 300)
+                tr0 = nt.nodes.new("ShaderNodeBsdfTransparent")
+                tr0.location = (-650, 350)
+                nt.links.new(em.outputs[0], add.inputs[0])
+                nt.links.new(tr0.outputs[0], add.inputs[1])
+                light_out = add.outputs[0]
+            if not l.get("two_sided"):
+                # Cycles の発光は両面から出る。Arnold などのメッシュライトは法線の側だけなので、裏は光らせない
+                geo = nt.nodes.new("ShaderNodeNewGeometry")
+                geo.location = (-650, 650)
+                ms = nt.nodes.new("ShaderNodeMixShader")
+                ms.location = (-150, 300)
+                nt.links.new(geo.outputs["Backfacing"], ms.inputs[0])
+                nt.links.new(light_out, ms.inputs[1])
+                if show_mesh:
+                    bk = nt.nodes.new("ShaderNodeBsdfDiffuse")
+                    bk.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+                else:
+                    bk = nt.nodes.new("ShaderNodeBsdfTransparent")
+                bk.location = (-650, 0)
+                nt.links.new(bk.outputs[0], ms.inputs[2])
+                light_out = ms.outputs[0]
+                for owner in (m, getattr(m, "cycles", None)):
+                    if owner is not None and hasattr(owner, "emission_sampling"):
+                        try:
+                            owner.emission_sampling = "FRONT"
+                        except Exception:
+                            pass
+            if hide_light:
+                lp = nt.nodes.new("ShaderNodeLightPath")
+                lp.location = (-450, 450)
+                mix = nt.nodes.new("ShaderNodeMixShader")
+                mix.location = (-200, 0)
+                nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs[0])
+                nt.links.new(light_out, mix.inputs[1])
+                if show_mesh and old is not None and old.use_nodes and old.node_tree is not None:
+                    # 元のマテリアルのノードを複製して、カメラの光線ではそれを見せる
+                    src_out = next((n for n in old.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+                    try:
+                        cam_sh = None
+                        if src_out is not None and src_out.inputs["Surface"].is_linked:
+                            # 元のツリーのノードを、このマテリアルにそのまま写す
+                            mapping = {}
+                            for n0 in old.node_tree.nodes:
+                                if n0.type == "OUTPUT_MATERIAL":
+                                    continue
+                                n1 = nt.nodes.new(n0.bl_idname)
+                                for prop in ("image", "blend_type", "data_type", "operation", "interpolation", "projection",
+                                             "extension", "space", "uv_map", "distribution", "subsurface_method"):
+                                    if hasattr(n0, prop):
+                                        try:
+                                            setattr(n1, prop, getattr(n0, prop))
+                                        except Exception:
+                                            pass
+                                for a, b in zip(n0.inputs, n1.inputs):
+                                    if hasattr(a, "default_value") and not a.is_linked:
+                                        try:
+                                            b.default_value = a.default_value
+                                        except Exception:
+                                            pass
+                                n1.location = (n0.location[0] - 700, n0.location[1] - 400)
+                                mapping[n0.name] = n1
+                            for lk in old.node_tree.links:
+                                if lk.to_node.type == "OUTPUT_MATERIAL":
+                                    continue
+                                a, b = mapping.get(lk.from_node.name), mapping.get(lk.to_node.name)
+                                if a and b:
+                                    fo = next((x for x in a.outputs if x.identifier == lk.from_socket.identifier), None)
+                                    ti = next((x for x in b.inputs if x.identifier == lk.to_socket.identifier), None)
+                                    if fo and ti:
+                                        nt.links.new(fo, ti)
+                            lk0 = src_out.inputs["Surface"].links[0]
+                            n_src = mapping.get(lk0.from_node.name)
+                            if n_src is not None:
+                                cam_sh = next((x for x in n_src.outputs if x.identifier == lk0.from_socket.identifier), None)
+                        if cam_sh is not None:
+                            nt.links.new(cam_sh, mix.inputs[2])
+                    except Exception as e:
+                        core.log("メッシュライトの元のマテリアルを写せません %s: %s" % (ob.name, e))
+                    if not mix.inputs[2].is_linked:
+                        g = nt.nodes.new("ShaderNodeBsdfDiffuse")
+                        g.location = (-450, -200)
+                        nt.links.new(g.outputs[0], mix.inputs[2])
+                elif show_mesh:
+                    g = nt.nodes.new("ShaderNodeBsdfDiffuse")
+                    g.location = (-450, -200)
+                    nt.links.new(g.outputs[0], mix.inputs[2])
+                else:
+                    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+                    tr.location = (-450, -200)
+                    nt.links.new(tr.outputs[0], mix.inputs[2])
+                nt.links.new(mix.outputs[0], out.inputs["Surface"])
+            else:
+                nt.links.new(light_out, out.inputs["Surface"])
+            made[key] = m
+        if not ob.material_slots:
+            ob.data.materials.append(m)
+        else:
+            ob.material_slots[i].material = m
+    if not show_mesh and not hide_light and hasattr(ob, "visible_camera"):
+        pass        # 光としてカメラに見せる（Arnold の Light Visible オン）
+
+
+def _make_world(l, nat):
+    """Dome → 新しい World（今の World は消さずに残し、シーンの World を新しい方にする）"""
+    from . import lights
+    from mathutils import Matrix
+    sc = bpy.context.scene
+    w = bpy.data.worlds.new(l["name"] or "Dome")
+    w.use_nodes = True
+    nt = w.node_tree
+    if nat and nat.get("tree"):
+        images = {}
+        for F in nat.get("files") or []:
+            p = F.get("resolved") or F.get("path")
+            try:
+                img = bpy.data.images.load(p, check_existing=True)
+                try:
+                    img.colorspace_settings.name = F.get("cs") or img.colorspace_settings.name
+                except Exception:
+                    pass
+                images[F["node"]] = img
+            except Exception:
+                pass
+        if _restore_tree(nt, nat["tree"], images, {}, nat.get("groups") or {}):
+            vis = (nat.get("props") or {}).get("cycles_visibility.camera")
+            if vis is not None and hasattr(w, "cycles_visibility"):
+                w.cycles_visibility.camera = bool(vis)
+            env = _world_env(w)
+            if env is not None and l.get("q_samples"):
+                for tt, q in l["q_samples"]:
+                    env["bg"].inputs["Strength"].default_value = float(q)
+                    env["bg"].inputs["Strength"].keyframe_insert("default_value", frame=tt)
+            sc.world = w
+            return w
+        nt = w.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.location = (-250, 0)
+    nt.links.new(bg.outputs[0], out.inputs["Surface"])
+    bg.inputs["Strength"].default_value = float(l["q"])
+    bg.inputs["Color"].default_value = list(lights.final_color(l)) + [1.0]
+    for tt, q in l.get("q_samples") or []:
+        bg.inputs["Strength"].default_value = float(q)
+        bg.inputs["Strength"].keyframe_insert("default_value", frame=tt)
+    if l.get("texture"):
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.location = (-550, 0)
+        try:
+            env.image = bpy.data.images.load(l["texture"], check_existing=True)
+        except Exception as e:
+            core.log("Dome の HDRI を読めません %s: %s" % (l["texture"], e))
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-1050, 0)
+        mp = nt.nodes.new("ShaderNodeMapping")
+        mp.location = (-800, 0)
+        mp.vector_type = "POINT"
+        nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+        nt.links.new(mp.outputs["Vector"], env.inputs["Vector"])
+        # 回転: R = B^T · W（W = B · R）。色の倍率は Background の色に
+        tint = lights.final_color(l)
+        bg.inputs["Color"].default_value = list(tint) + [1.0]
+        if max(abs(c - 1.0) for c in tint) > 1e-6:
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            mix.inputs[0].default_value = 1.0
+            mix.location = (-300, -200)
+            nt.links.new(env.outputs["Color"], mix.inputs[6])
+            mix.inputs[7].default_value = list(tint) + [1.0]
+            nt.links.new(mix.outputs[2], bg.inputs["Color"])
+        smps = l["world"]
+        for t, W in smps:
+            R = [[sum(_WORLD_B[k][i] * W[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+            e = Matrix(R).to_euler("XYZ")
+            mp.inputs["Rotation"].default_value = e
+            if len(smps) > 1:
+                mp.inputs["Rotation"].keyframe_insert("default_value", frame=t)
+    if hasattr(w, "cycles_visibility"):
+        w.cycles_visibility.camera = bool(l.get("camera", True))
+    sc.world = w
+    core.log("Dome を新しい World「%s」にしました（前の World は残しています）" % w.name)
+    return w
 
 
 def _write_track(path, o, objs):
@@ -1739,6 +2496,12 @@ def import_usd(path, mats, o):
         _apply_usd_cameras(path, new)
     except Exception as e:
         core.log("カメラのレンズを USD の値に合わせられません: %s" % e)
+    if o.get("lights"):
+        try:
+            create_lights(o["lights"], o, new)
+        except Exception as e:
+            import traceback
+            core.log("ライトを作れません: %s\n%s" % (e, traceback.format_exc()))
     if o.get("namespace"):
         ns = core.sanitize(o["namespace"])
         col = bpy.data.collections.get(ns) or bpy.data.collections.new(ns)

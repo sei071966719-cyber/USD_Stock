@@ -2092,6 +2092,16 @@ def prepare_import(stock_usd, dst_up, dst_mpu, strip_materials=True, out_path=No
         Pi = P.GetInverse()
         axis_change = src_up != dst_up
         cam_paths = set(p_.GetPath() for p_ in prims if p_.IsA(UsdGeom.Camera))
+        # ライト（UsdLux）もカメラと同じ: ローカルの -Z が照らす向きなので、向きを保つ変換にする。
+        # 大きさ（width / height / radius / length）は単位の倍率、normalize オンの強さ（面積で割る）は倍率の 2 乗
+        light_prims = []
+        try:
+            from . import lights as _lights
+            light_prims = [p_ for p_ in prims if _lights.is_light(p_) and not p_.IsA(UsdGeom.Mesh)]
+        except Exception:
+            _lights = None
+        light_paths = set(p_.GetPath() for p_ in light_prims)
+        cam_paths |= light_paths
         # 変更の通知を 1 回にまとめる（属性ごとに通知・再計算が走ると、大きな背景で遅い）。
         # ループの中では、書き換える前の値だけを読む（_samples で先に読む）ので、まとめても結果は変わらない
         with Sdf.ChangeBlock():
@@ -2139,6 +2149,18 @@ def prepare_import(stock_usd, dst_up, dst_mpu, strip_materials=True, out_path=No
                         if old in axis_names:
                             a.Set(axis_names[perm.index(axis_names.index(old))])
                 _convert_skel(prim, perm, signs, scale, C, Ci, default)
+                if scale != 1 and light_prims and prim.GetPath() in light_paths:
+                    for an in ("inputs:width", "inputs:height", "inputs:radius", "inputs:length"):
+                        if prim.HasAttribute(an):
+                            scale_attr(prim.GetAttribute(an))
+                    na = prim.GetAttribute("inputs:normalize")
+                    if (na and na.Get() and prim.GetTypeName() not in ("DistantLight", "DomeLight")
+                            and prim.HasAttribute("inputs:intensity")):
+                        ia_ = prim.GetAttribute("inputs:intensity")
+                        if ia_.HasAuthoredValue():
+                            for t, v in _samples(ia_, default):
+                                if v is not None:
+                                    ia_.Set(v * scale * scale, t)
                 if prim.IsA(UsdGeom.Boundable):
                     ea = UsdGeom.Boundable(prim).GetExtentAttr()
                     if ea and ea.HasAuthoredValue() and not (prim.HasAuthoredReferences()
@@ -2866,8 +2888,13 @@ def stage_info(usd_path):
         n_cam, n_loc = track.stage_counts(st)
     except Exception:
         n_cam = n_loc = 0
+    try:
+        from . import lights
+        n_light = lights.count_lights(st)
+    except Exception:
+        n_light = 0
     return {"up_axis": UsdGeom.GetStageUpAxis(st), "meters_per_unit": UsdGeom.GetStageMetersPerUnit(st),
-            "meshes": meshes, "animated": animated, "cameras": n_cam, "locators": n_loc,
+            "meshes": meshes, "animated": animated, "cameras": n_cam, "locators": n_loc, "lights": n_light,
             "time": [st.GetStartTimeCode(), st.GetEndTimeCode(), st.GetTimeCodesPerSecond()] if animated else None}
 
 

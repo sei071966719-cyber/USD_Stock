@@ -1,4 +1,4 @@
-// Stock Paste USD - Unity Editor 用（ペースト / 受信）
+﻿// Stock Paste USD - Unity Editor 用（ペースト / 受信）
 // 置き場所: <プロジェクト>/Assets/Editor/StockPasteUSD/StockPasteUsd.cs
 // USD の読み込みには Unity 公式の USD Importer パッケージ (com.unity.importer.usd) を使います。
 // 入っていなければ、このスクリプトが初回に自動で追加します。
@@ -33,7 +33,7 @@ namespace StockPasteUsd
     [InitializeOnLoad]
     public static class Core
     {
-        public const string Version = "3.2.0";
+        public const string Version = "3.4.0";
         const string AssetRoot = "Assets/StockPasteUSD";
         static double _lastPoll, _lastBeat;
         static UnityEditor.PackageManager.Requests.ListRequest _list;
@@ -377,7 +377,7 @@ namespace StockPasteUsd
             _animSrc = m.animation ? Path.GetFullPath(renamed ? ascii : Path.Combine(src, file)) : null;
             _animName = m.name;
             Directory.CreateDirectory(dstDir);
-            foreach (var f in new[] { "materials.json", "meta.json", "thumb.png", "mesh_extras.json", "mesh_extras.bin" })
+            foreach (var f in new[] { "materials.json", "meta.json", "thumb.png", "mesh_extras.json", "mesh_extras.bin", "lights.json" })
                 if (File.Exists(Path.Combine(src, f))) File.Copy(Path.Combine(src, f), Path.Combine(dstDir, f), true);
             // テクスチャはマテリアルが使うものだけコピーする（フォルダごとだと、使わない画像まで Unity が読み込んで重い）
             if (!CopyUsedTextures(src, dstDir))
@@ -1020,6 +1020,8 @@ namespace StockPasteUsd
                     catch (Exception e) { Debug.LogWarning("[StockPasteUSD] Humanoid を作れませんでした: " + e.Message); }
                 }
                 ApplyAnimation(go, dstDir);
+                try { LightBuilder.Apply(go, dstDir); }
+                catch (Exception e) { Debug.LogWarning("[StockPasteUSD] ライトを作れませんでした: " + e); }
                 Undo.RegisterCreatedObjectUndo(go, "Stock Paste USD");
                 Selection.activeGameObject = go;
                 Lap("仕上げ");
@@ -1369,6 +1371,8 @@ namespace StockPasteUsd
                 catch (Exception e) { Debug.LogWarning("[StockPasteUSD] Humanoid を作れませんでした: " + e.Message); }
             }
             ApplyAnimation(go, Path.GetDirectoryName(assetPath).Replace('\\', '/'));
+            try { LightBuilder.Apply(go, Path.GetDirectoryName(assetPath).Replace('\\', '/')); }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] ライトを作れませんでした: " + e); }
             Undo.RegisterCreatedObjectUndo(go, "Stock Paste USD");
             Selection.activeGameObject = go;
             Debug.Log("[StockPasteUSD] ペーストしました: " + name);

@@ -201,6 +201,22 @@ class StockPasteWindow(QtWidgets.QWidget):
         row.addWidget(self._check("モーション", "animation",
                                   "再生範囲のアニメーションも書き出す（オフなら現在フレームだけ・高速）"))
         row.addWidget(self._check("リグ", "rig", "ジョイント・ウェイト（スキン）・ブレンドシェイプも書き出す"))
+        if getattr(core.host, "RIG_BAKE", False) and "rig" not in hide:
+            # コンストレイン・IK などで動くリグの焼き込み（Maya）
+            self.bake = QtWidgets.QComboBox()
+            for k, label in (("auto", "焼込: 自動"), ("always", "焼込: 常に"), ("never", "焼込: しない")):
+                self.bake.addItem(label, k)
+            self.bake.setToolTip(
+                "リグの書き出し方\n"
+                "自動 = ジョイントのチェーンが分かれたリグ（グループの下に別々のチェーンがある）だけ焼き込む\n"
+                "常に = スキンがあれば必ず焼き込む（コントローラー・コンストレイン・IK を持っていかず、\n"
+                "　　　 評価したジョイントの動きを毎フレーム 1 つのスケルトンに焼き込む）\n"
+                "しない = 今までどおり（Maya USD のスケルトン）")
+            keys = ["auto", "always", "never"]
+            cur = core.opt("rig_bake")
+            self.bake.setCurrentIndex(keys.index(cur) if cur in keys else 0)
+            self.bake.currentIndexChanged.connect(lambda i: core.set_opt("rig_bake", self.bake.itemData(i)))
+            row.addWidget(self.bake)
         row.addWidget(self._check("サムネ", "thumbnail"))
         row.addStretch(1)
         self.fmt = QtWidgets.QComboBox()

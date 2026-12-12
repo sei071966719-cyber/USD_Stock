@@ -359,9 +359,98 @@ def import_usd(path, mats, o):
         out.setRenderFlag(True)
         geo.layoutChildren()
         geo.moveToGoodPosition()
+        if o.get("lights"):
+            try:
+                created += create_lights(o["lights"], o)
+            except Exception as e:
+                core.log("ライトを作れません: %s" % e)
         geo.setSelected(True, clear_all_selected=True)
     _LAST_PASTE = [n.path() for n in created]
     return [n.name() for n in created]
+
+
+# --------------------------------------------------------------------------------------
+# ライト（/obj の hlight / envlight）。※ ライセンスが無く動作を確かめていない
+#   hlight は -Z を照らす（UsdLux と同じ）。強さは UsdLux（Karma）と同じ意味で入れる:
+#   面光源・球 = 放射輝度（normalizearea オフ）、点・スポット = 放射強度（シーン単位）、平行光源 = 照度、envlight = 倍率
+# --------------------------------------------------------------------------------------
+def _try_set(node, names, value):
+    for n in names:
+        p = node.parmTuple(n) if isinstance(value, (list, tuple)) else node.parm(n)
+        if p is not None:
+            try:
+                p.set(value)
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def create_lights(ls, o):
+    from . import lights
+    obj = hou.node("/obj")
+    up, mpu = up_and_mpu()
+    made, skipped = [], []
+    for l in ls:
+        try:
+            t = l["type"]
+            name = core.sanitize(l["name"]) or "light"
+            if t == "mesh":
+                skipped.append(name)
+                continue
+            if t == "dome":
+                n = obj.createNode("envlight", name)
+                if l.get("texture"):
+                    _try_set(n, ("env_map",), l["texture"].replace("\\", "/"))
+                _try_set(n, ("light_intensity",), float(l["q"]))
+                _try_set(n, ("light_color",), lights.final_color(l))
+                _try_set(n, ("light_contribprimary", "contribprimary"), 1 if l.get("camera", True) else 0)
+            else:
+                n = obj.createNode("hlight::2.0", name) if hou.nodeType(hou.objNodeTypeCategory(), "hlight::2.0") else obj.createNode("hlight", name)
+                v = lights.arnold_values(l, mpu)          # Arnold と同じ式（intensity·2^exposure、点はシーン単位の放射強度）
+                if t == "distant":
+                    _try_set(n, ("light_type",), "distant")
+                elif t == "rect":
+                    _try_set(n, ("light_type",), "grid")
+                    _try_set(n, ("areasize",), [l["width"] / mpu, l["height"] / mpu])
+                elif t == "disk":
+                    _try_set(n, ("light_type",), "disk")
+                    _try_set(n, ("areasize",), [2 * l["radius"] / mpu, 2 * l["radius"] / mpu])
+                elif t == "cylinder":
+                    _try_set(n, ("light_type",), "tube")
+                    _try_set(n, ("areasize",), [l["length"] / mpu, 2 * l["radius"] / mpu])
+                elif l.get("point") or not l.get("radius"):
+                    _try_set(n, ("light_type",), "point")
+                else:
+                    _try_set(n, ("light_type",), "sphere")
+                    _try_set(n, ("areasize",), [2 * l["radius"] / mpu, 2 * l["radius"] / mpu])
+                    v = {"intensity": l["q"] / 2.0 ** float(l.get("exposure") or 0.0), "exposure": l.get("exposure") or 0.0}
+                _try_set(n, ("normalizearea",), 0)
+                _try_set(n, ("light_intensity",), float(v["intensity"]))
+                _try_set(n, ("light_exposure",), float(v["exposure"]))
+                _try_set(n, ("light_color",), lights.final_color(l))
+                if l.get("spot"):
+                    inner, outer = lights.spot_inner_outer(l["spot"])
+                    _try_set(n, ("coneenable",), 1)
+                    _try_set(n, ("coneangle",), 2.0 * outer)
+                    _try_set(n, ("conedelta",), outer - inner)
+                if l.get("ies"):
+                    _try_set(n, ("areamap", "light_iesfile", "ies_file"), l["ies"]["file"].replace("\\", "/"))
+                _try_set(n, ("shadow_type",), "raytrace" if l.get("shadow", True) else "off")
+                _try_set(n, ("light_contribprimary", "contribprimary"), 1 if l.get("camera", True) else 0)
+            W = l["world"][0][1]
+            n.setWorldTransform(hou.Matrix4([[float(x) for x in r] for r in W]))
+            if len(l["world"]) > 1:
+                core.log("Houdini: ライト %s の動きは最初のフレームだけです" % name)
+            made.append(n)
+        except Exception as e:
+            core.log("ライトを作れません %s: %s" % (l.get("name"), e))
+            skipped.append(l.get("name"))
+    if made:
+        core.log("ライトを作りました: %d 個（Houdini は未確認）" % len(made))
+    if skipped:
+        core.notify("作れなかったライト（メッシュライトなど）: %s" % ", ".join(str(s) for s in skipped[:5]), error=True)
+    return made
 
 
 # --------------------------------------------------------------------------------------
