@@ -2044,7 +2044,8 @@ def prepare_import(stock_usd, dst_up, dst_mpu, strip_materials=True, out_path=No
         except Exception:
             pass
 
-    pc = _point_cache_plan(prims, stock_usd, convert, dst_up, dst_mpu) if point_cache else None
+    pc = _point_cache_plan(prims, stock_usd, convert, dst_up, dst_mpu,
+                           root.timeCodesPerSecond if root.HasTimeCodesPerSecond() else None) if point_cache else None
     skip_conv = pc["skip"] if pc else set()
     if pc:
         pc["mode"] = "retarget" if point_cache == "retarget" else "deformer"
@@ -2333,7 +2334,7 @@ def _stub_colors(materials):
     return out
 
 
-def _point_cache_plan(prims, stock_usd, convert, dst_up, dst_mpu):
+def _point_cache_plan(prims, stock_usd, convert, dst_up, dst_mpu, tcps=None):
     """頂点アニメーションのあるメッシュと、動きを読む USD（変換が要るときはストックの隣のキャッシュ用レイヤー）を決める"""
     from pxr import Sdf, UsdGeom
 
@@ -2348,9 +2349,12 @@ def _point_cache_plan(prims, stock_usd, convert, dst_up, dst_mpu):
     plan = {"prims": pc, "convert": convert, "skip": set(), "file": os.path.abspath(stock_usd), "valid": True,
             "stock": os.path.abspath(stock_usd)}
     if convert:
-        cache = os.path.join(os.path.dirname(os.path.abspath(stock_usd)), "pointcache_%sup_%g.usdc" % (dst_up, dst_mpu))
+        # キャッシュは貼る先の軸・単位・fps ごとに作る（タイムコードを貼る先の fps に合わせて書くので、
+        # fps の違うシーンに貼ったときのキャッシュを使い回すと、再生の長さがずれる）
+        fps = "_%gfps" % float(tcps) if tcps else ""
+        cache = os.path.join(os.path.dirname(os.path.abspath(stock_usd)), "pointcache_%sup_%g%s.usdc" % (dst_up, dst_mpu, fps))
         st = os.stat(stock_usd)
-        stamp = "%d_%d" % (st.st_size, int(st.st_mtime))
+        stamp = "%d_%d%s" % (st.st_size, int(st.st_mtime), fps)
         valid = False
         if os.path.isfile(cache):
             try:
