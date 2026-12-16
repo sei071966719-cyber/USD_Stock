@@ -45,6 +45,7 @@ DEFAULT_OPTS = {
     "namespace": False, "accept": True, "material_target": "auto", "bundle_textures": True,
     "max_udim": "single", "rig": True, "include_hidden": False,
     "rig_bake": "auto",             # Maya: コンストレインなどで動くリグのジョイントを焼き込む（auto / always / never）
+    "render_target": "auto",        # Painter: 貼る先で組むマテリアル（auto / arnold / vray / standard）。cm["render_target"] に入れる
     "native_materials": True,       # 同じツールへ戻すときは、元のマテリアル（ノード構成・全設定）をそのまま使う
     "point_cache": True,            # 頂点アニメーションは USD から直接読む（Maya: フレームごとのメッシュを作らないので速い）
     "paste_instances": True,        # ストックでまとめた同じ形のメッシュを、ツールのインスタンス（形の共有）として貼る

@@ -1960,9 +1960,23 @@ def _arnold_active():
         return False
 
 
+# ストックで選んだ書き出し先（Painter の「書き出し先」）→ 3ds Max で組むマテリアル
+_RENDER_TARGET = {"arnold": "ai_standard_surface", "vray": "VRayMtl", "standard": "PhysicalMaterial"}
+_RT_WARNED = set()
+
+
 def _target_for(cm, pref):
     if pref in TABLES and _get(rt, pref) is not None:
         return pref
+    rt_ = cm.get("render_target")
+    if rt_ in _RENDER_TARGET:
+        t = _RENDER_TARGET[rt_]
+        if _get(rt, t) is not None:
+            return t
+        if rt_ not in _RT_WARNED:
+            _RT_WARNED.add(rt_)
+            core.log("書き出し先は %s ですが、この 3ds Max では %s が使えません（入っていない）。いつもの組み方にします"
+                     % ({"arnold": "Arnold", "vray": "V-Ray"}.get(rt_, rt_), t))
     if _arnold_active():
         return "ai_standard_surface"        # レンダラーが Arnold なら Arnold のマテリアルで組む
     if _vray_active():
@@ -2053,6 +2067,8 @@ def assign_materials(plan, mats, stock):
     pref = core.opt("material_target")
     if pref not in TABLES:
         pref = "VRayMtl" if _vray_active() else "PhysicalMaterial"
+    if core.opt("material_target") not in TABLES and any((cm or {}).get("render_target") for cm in (mats or {}).values()):
+        pref = None         # 書き出し先が選ばれたストック（Painter）は、その選択で組む（_target_for）
     with pymxs.undo(True, "StockPasteUSD assign"):
         for t, key in plan:
             cm = mats[key]

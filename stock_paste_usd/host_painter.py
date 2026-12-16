@@ -1067,9 +1067,15 @@ def _flat(path, mode):
         return False
 
 
+# 書き出し先（貼る先でどのマテリアルで組むか）。ストックの各マテリアルに render_target として入れる
+RENDER_TARGETS = [("auto", "書き出し先: 自動"), ("arnold", "Arnold（aiStandardSurface）"),
+                  ("vray", "V-Ray（VRayMtl）"), ("standard", "Blender・標準（Principled / Standard Surface）")]
+
+
 def _mats_from_textures(tex):
     """書き出したテクスチャ → テクスチャセットごとの共通マテリアル（ベースカラー・発光は sRGB、ほかは Raw）"""
     mats = {}
+    target = core.opt("render_target")
     for ts in TS.all_texture_sets():
         name = _tsn(ts)
         files = tex.get(name) or {}
@@ -1096,6 +1102,8 @@ def _mats_from_textures(tex):
                     cm["emission_weight"] = {"value": 1.0}
             else:
                 cm[key] = {"value": 1.0, "tex": {"file": f, "cs": "raw", "ch": "r"}}
+        if target in ("arnold", "vray", "standard"):
+            cm["render_target"] = target
         mats[name] = cm
     return mats
 

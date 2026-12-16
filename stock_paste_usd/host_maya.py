@@ -1299,10 +1299,24 @@ class _Builder(object):
             cmds.connectAttr(ds + ".displacement", sg + ".displacementShader", force=True)
 
 
+# ストックで選んだ書き出し先（Painter の「書き出し先」）→ Maya で組むマテリアル
+_RENDER_TARGET = {"arnold": "aiStandardSurface", "vray": "VRayMtl", "standard": "standardSurface"}
+_RT_WARNED = set()
+
+
 def _target_for(cm, pref):
     exists = lambda t: t in _node_types()
     if pref and pref != "auto" and pref in TABLES and exists(pref):
         return pref
+    rt_ = cm.get("render_target")
+    if rt_ in _RENDER_TARGET:
+        t = _RENDER_TARGET[rt_]
+        if exists(t):
+            return t
+        if rt_ not in _RT_WARNED:
+            _RT_WARNED.add(rt_)
+            core.log("書き出し先は %s ですが、この Maya では %s が使えません（プラグインが読み込まれていない）。"
+                     "いつもの組み方にします" % ({"arnold": "Arnold", "vray": "V-Ray"}.get(rt_, rt_), t))
     # レンダラーが V-Ray なら VRayMtl で組む（V-Ray から来たマテリアルも、V-Ray が読み込まれていれば VRayMtl に戻す）
     if _vray_active():
         return "VRayMtl"

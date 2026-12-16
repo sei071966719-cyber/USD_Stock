@@ -1,4 +1,4 @@
-# Stock Paste USD v3.4.0
+# Stock Paste USD v3.5.0
 
 起動中の DCC ツールの間で、**USD** を共通形式にしてモデルをコピー＆ペーストするツールです。
 貼り付け先では、マテリアルを **そのツールの標準ノード** と **正しいカラースペース** で組み直します。
@@ -15,6 +15,20 @@
 | Unity 2019.4 以降 | 対応（スキン・ボーン・ウェイト・ブレンドシェイプ付きで、ペーストもストックもできる） | lilToon が入っていれば lilToon（トゥーン用の設定済み）、無ければ URP Lit / HDRP Lit / Standard。テンプレートマテリアルを指定すると、それを複製してテクスチャを差し替え |
 
 ---
+
+## v3.5.0 の変更点（2026/12/16）: Painter から書き出すときに、組むマテリアルを選べる
+
+- Painter の Stock Paste USD のウィンドウに「書き出し先」を追加しました（ストック・マテリアルのストックの両方）
+  | 書き出し先 | Maya | 3ds Max | Blender |
+  |---|---|---|---|
+  | 自動（今までどおり） | 貼る先のレンダラーに合わせる | 同左 | Principled BSDF |
+  | Arnold | aiStandardSurface | ai_standard_surface | Principled BSDF |
+  | V-Ray | VRayMtl | VRayMtl | Principled BSDF |
+  | Blender・標準 | Standard Surface | フィジカルマテリアル | Principled BSDF |
+- 選んだものは、ストックの各マテリアルに記録されます。貼る先のレンダラーの設定より優先します
+  （貼る側の「マテリアル」の設定で種類を直接選んだときは、そちらが優先）
+- 選んだレンダラーが貼る先に無いとき（V-Ray が入っていない 3ds Max など）は、ログに出して今までの組み方にします
+- Blender は業界標準の Principled BSDF（OpenPBR に基づくシェーダー）で組みます。Unity・Unreal は今までどおり
 
 ## v3.4.0 の変更点（2026/12/12）: コンストレイン・IK で動くリグの焼き込み（Maya）
 
@@ -233,7 +247,7 @@ Maya で「Untrusted Plugin Loading」の警告が出たら **Allow** を押し�
 - **3ds Max に入らない**: 一度も起動していない Max には入りません。Max を 1 回起動して閉じてから、もう一度インストールしてください。
 - **DCC が一覧に出ない**: 一度その DCC を起動して閉じてから、Setup を開き直してください（ユーザーフォルダができると見つかります）。
 - **手動で入れる**（PowerShell が使えない PC）: zip の中身を半角英数字だけのフォルダ（例: `C:\Tools\StockPasteUSD`）に置き、次を自分で作ります。
-  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.4.0 C:/Tools/StockPasteUSD/maya`
+  - Maya: `ドキュメント\maya\modules\stockPasteUSD.mod` に 1 行 `+ StockPasteUSD 3.5.0 C:/Tools/StockPasteUSD/maya`
   - Blender: `blender\stock_paste_usd_addon` フォルダを Blender のアドオンとしてインストールし、中の `__init__.py` の `@INSTALL_DIR@` を `C:/Tools/StockPasteUSD` に書き換える
   - Nuke: `%USERPROFILE%\.nuke\menu.py` に `exec(open('C:/Tools/StockPasteUSD/nuke/stock_paste_usd_menu.py', encoding='utf-8').read())  # Stock Paste USD`
 

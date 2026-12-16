@@ -217,6 +217,25 @@ class StockPasteWindow(QtWidgets.QWidget):
             self.bake.setCurrentIndex(keys.index(cur) if cur in keys else 0)
             self.bake.currentIndexChanged.connect(lambda i: core.set_opt("rig_bake", self.bake.itemData(i)))
             row.addWidget(self.bake)
+        targets_r = list(getattr(core.host, "RENDER_TARGETS", []) or [])
+        if targets_r:
+            # Painter: 貼る先でどのマテリアルで組むか
+            self.render_target = QtWidgets.QComboBox()
+            for k, label in targets_r:
+                self.render_target.addItem(label, k)
+            self.render_target.setToolTip(
+                "貼る先で組むマテリアル\n"
+                "自動 = 貼る先のレンダラーに合わせる（今までどおり）\n"
+                "Arnold = Maya: aiStandardSurface / 3ds Max: ai_standard_surface\n"
+                "V-Ray = Maya・3ds Max: VRayMtl\n"
+                "Blender・標準 = Blender: Principled BSDF / Maya: Standard Surface / 3ds Max: フィジカルマテリアル\n"
+                "（Blender はどれを選んでも Principled BSDF。選んだレンダラーが貼る先に無いときは、いつもの組み方になります）")
+            keys = [k for k, _ in targets_r]
+            cur = core.opt("render_target")
+            self.render_target.setCurrentIndex(keys.index(cur) if cur in keys else 0)
+            self.render_target.currentIndexChanged.connect(
+                lambda i: core.set_opt("render_target", self.render_target.itemData(i)))
+            row.addWidget(self.render_target)
         row.addWidget(self._check("サムネ", "thumbnail"))
         row.addStretch(1)
         self.fmt = QtWidgets.QComboBox()
