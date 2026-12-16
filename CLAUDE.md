@@ -3,7 +3,8 @@
 返答は必ず日本語。作業前に `docs/RELEASE_PLAN.md`（計画）と `docs/PROGRESS.md`（進捗）を読む。
 
 ## やってよいこと / いけないこと
-- ユーザーが「やって」と言ったフェーズだけ進める。フェーズが終わったら報告して止まる。頼まれていない実機検証・PC 操作はしない
+- 承認範囲: P0〜P5（RELEASE_PLAN §1）。フェーズごとに止まらず進めてよい。Houdini の作業は今回しない（後日ユーザーが学校ライセンスで）
+- 止まってユーザーに聞くのは: GitHub への push / Release、計画に無い大きな判断、ユーザーのファイルを消す・上書きするとき
 - **ユーザーのシーン・プロジェクトを変更・保存しない**。検証は `C:\Users\seiya719\StockPasteUSD\_test\` 以下のテスト用シーン / テスト用 Unity・Unreal プロジェクトで行う
 - GitHub への push・Release の更新はユーザーの確認後
 - Houdini のライセンス制限（Apprentice/Indie の USD 書き出し制限）を回避する実装はしない
@@ -21,7 +22,8 @@
 - Unreal はビューポート取得不可 → capture_window
 - 頂点キャッシュは fps ごとに別ファイル（`pointcache_<up>_<fps>fps`）
 - PowerShell 5 の `Out-File -Encoding UTF8` は BOM 付き。.pth や Python が読むファイルに BOM を付けない
-- 共通マテリアルの変換は `usdkit.upgrade_material()` の 1 か所に集める（v1 ↔ v2）
+- 共通マテリアルの v1 ↔ v2 変換は `stock_paste_usd/matlang/schema.py`（upgrade / to_v1 / for_host / from_host）の 1 か所に集める
+- 単体テスト: `python tests/test_matlang_schema.py`（pxr 不要）。pxr 込みは mayapy / Blender で
 
 ## 進め方
 1. 変更はリポジトリ（/home/claude/usd_stock）で行い、PC には `v<版>` フォルダへ反映 → install.ps1 で入れる
