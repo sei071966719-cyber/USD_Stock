@@ -29,8 +29,28 @@ import traceback
 import uuid
 
 from . import VERSION, lights, usdkit
+from .matlang import schema as matlang
 
 host = None                  # host_*.py モジュール
+
+
+# --------------------------------------------------------------------------------------
+# 共通言語（マテリアル）の版合わせ。ストックの中身は常に v2、ホストとのやり取りはホストの版（host.MATLANG）で
+# --------------------------------------------------------------------------------------
+def _mats_from_host(mats):
+    return {k: matlang.from_host(v, host) for k, v in (mats or {}).items()}
+
+
+def _mats_for_host(mats):
+    return {k: matlang.for_host(v, host) for k, v in (mats or {}).items()}
+
+
+def _materials_json(path, cms, bindings):
+    """USD を読めない読み込み側（Unity）向けの materials.json。
+    "materials" は v1（v3.x の Unity パッケージが読める形）、"materials_v2" に共通言語 v2 をそのまま入れる"""
+    _write_json(path, {"version": 1, "schema": matlang.SCHEMA_VERSION, "working_space": "lin_rec709",
+                       "materials": {k: matlang.to_v1(v) for k, v in (cms or {}).items()},
+                       "materials_v2": cms or {}, "bindings": bindings or {}})
 POLL_SEC = 1.0
 HEARTBEAT_SEC = 2.0
 SESSION_STALE_SEC = 8.0
@@ -38,6 +58,7 @@ SESSION_STALE_SEC = 8.0
 ENV_DIR = "STOCK_PASTE_USD_DIR"
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".stock_paste_usd")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+CONTROLS_FILE = "controls.json"     # 焼き込んだリグのコントローラー（rigbake → 各ツールの apply_controls）
 DEFAULT_STOCK_DIR = os.path.join(os.path.expanduser("~"), "stock_paste_usd")
 
 DEFAULT_OPTS = {
@@ -420,7 +441,7 @@ def stock_copy(name=None, **over):
     try:
         t0 = time.time()
         o["name"] = name
-        mats = host.export_usd(export_path, o) or {}
+        mats = _mats_from_host(host.export_usd(export_path, o) or {})
         if not os.path.isfile(export_path):
             raise RuntimeError("USD が書き出されませんでした")
         anim_only = bool(over.get("anim_only"))
@@ -503,11 +524,13 @@ def stock_copy(name=None, **over):
                                                                    "lights": lights.lights_json(usd_path)})
             except Exception:
                 log("lights.json を書けません:\n" + traceback.format_exc())
+        if o.get("rig_controls") and not anim_only:
+            # 焼き込んだリグのコントローラー（形と動かすボーン）。貼る側がボーンに形を付ける
+            _write_json(os.path.join(tmp_dir, CONTROLS_FILE), o["rig_controls"])
+            meta["controls"] = len(o["rig_controls"].get("controls") or [])
         if info.get("cms"):
             # USD を読めないツール（Unity）向けに、共通マテリアルを JSON でも置いておく（パスはストックからの相対）
-            _write_json(os.path.join(tmp_dir, "materials.json"), {"version": 1, "working_space": "lin_rec709",
-                                                                  "materials": info["cms"],
-                                                                  "bindings": info.get("bindings") or {}})
+            _materials_json(os.path.join(tmp_dir, "materials.json"), info["cms"], info.get("bindings"))
         _write_json(os.path.join(tmp_dir, "meta.json"), meta)
         final = os.path.join(stocks_dir(), sid)
         os.rename(tmp_dir, final)
@@ -549,6 +572,7 @@ def stock_materials(name=None, **over):
     try:
         t0 = time.time()
         mats, hints = host.export_material_set(os.path.join(tmp_dir, "textures"), o)
+        mats = _mats_from_host(mats)
         if not mats:
             raise RuntimeError("書き出せるテクスチャがありません")
         name = (name or "").strip() or (host.scene_name() if hasattr(host, "scene_name") else "") or "materials"
@@ -570,8 +594,7 @@ def stock_materials(name=None, **over):
             "source": {"app": _host_name(), "label": host.label(), "scene": host.scene_name(),
                        "host": socket.gethostname(), "user": getpass.getuser(), "session": session_id()},
         }
-        _write_json(os.path.join(tmp_dir, "materials.json"), {"version": 1, "working_space": "lin_rec709",
-                                                              "materials": info.get("cms") or {}, "bindings": {}})
+        _materials_json(os.path.join(tmp_dir, "materials.json"), info.get("cms") or {}, {})
         _write_json(os.path.join(tmp_dir, "meta.json"), meta)
         try:
             _material_swatch(os.path.join(tmp_dir, "thumb.png"), info.get("cms") or {}, tmp_dir, info.get("colors"))
@@ -707,7 +730,7 @@ def assign_material_stock(stock, quiet=False):
         stock = get_stock(stock)
     t0 = time.time()
     try:
-        mats = usdkit.read_materials(stock.usd_file, host.working_space())
+        mats = _mats_for_host(usdkit.read_materials(stock.usd_file, host.working_space()))
     except Exception:
         log("マテリアルを読めません\n" + traceback.format_exc())
         notify("マテリアルを読めません（詳細はログ）", error=True)
@@ -751,7 +774,7 @@ def build_material_stock(stock):
     """マテリアルのストックから、割り当てずにマテリアルだけを作る"""
     if isinstance(stock, str):
         stock = get_stock(stock)
-    mats = usdkit.read_materials(stock.usd_file, host.working_space())
+    mats = _mats_for_host(usdkit.read_materials(stock.usd_file, host.working_space()))
     if not hasattr(host, "assign_materials"):
         notify("このツールでは使えません", error=True)
         return []
@@ -900,7 +923,7 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
             # 単位を持たないツール（Nuke）: ストックごとに単位を選ぶ（3D トラッキングは元のツールの数値のまま）
             up, mpu = host.paste_units(stock, up, mpu)
         with_mats = bool(stock.meta.get("materials", True))
-        mats = usdkit.read_materials(stock.usd_file, host.working_space()) if with_mats else {}
+        mats = _mats_for_host(usdkit.read_materials(stock.usd_file, host.working_space())) if with_mats else {}
         if getattr(host, "NATIVE_USD", False):
             # USD をそのまま読むツール（Nuke など）: マテリアルは USD のものを使い、ファイルは参照し続ける
             mats, path = {}, stock.usd_file
@@ -951,6 +974,16 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
                     host.set_time_range(float(tr[0]), float(tr[1]), float(tr[2] or 24.0))
                 except Exception as e:
                     log("再生範囲を設定できません: %s" % e)
+        # 焼き込んだリグのコントローラー: 形をボーンに付ける（ボーンを選んで回せるように）
+        if stock.meta.get("controls") and hasattr(host, "apply_controls") and include is None:
+            try:
+                from . import controls as _ctl
+                cd = _ctl.load(stock)
+                if cd:
+                    n_c = host.apply_controls(cd, new, o)
+                    log("コントローラーをボーンに付けました: %d / %d 個" % (n_c or 0, len(cd["controls"])))
+            except Exception:
+                log("コントローラーを付けられません:\n" + traceback.format_exc())
         t2 = time.time()
     except Exception:
         log("ペーストに失敗しました: %s\n%s" % (stock.name, traceback.format_exc()))
@@ -1153,11 +1186,13 @@ def init(host_module):
 def shutdown():
     stop_polling()
     remove_heartbeat()
-    try:
-        from . import ui
-        ui.close_window()
-    except Exception:
-        pass
+    for m in ("ui", "ui_tk"):
+        mod = sys.modules.get(__name__.rsplit(".", 1)[0] + "." + m)     # 開いていないウィンドウのために読み込まない
+        try:
+            if mod is not None:
+                mod.close_window()
+        except Exception:
+            pass
 
 
 atexit.register(remove_heartbeat)
@@ -1169,7 +1204,12 @@ atexit.register(remove_heartbeat)
 def _source_sig():
     d = os.path.dirname(os.path.abspath(__file__))
     try:
-        return tuple(sorted((f, os.path.getmtime(os.path.join(d, f))) for f in os.listdir(d) if f.endswith(".py")))
+        out = [(f, os.path.getmtime(os.path.join(d, f))) for f in os.listdir(d) if f.endswith(".py")]
+        sub = os.path.join(d, "matlang")       # 共通言語（サブパッケージ）の更新も見る
+        if os.path.isdir(sub):
+            out += [("matlang/" + f, os.path.getmtime(os.path.join(sub, f))) for f in os.listdir(sub)
+                    if f.endswith(".py")]
+        return tuple(sorted(out))
     except OSError:
         return None
 
@@ -1191,7 +1231,9 @@ def _hot_reload():
         proxy = sys.modules.get(pkg + ".usdproxy")
         if proxy is not None:
             proxy.shutdown()            # 別プロセスの USD 処理も新しいコードで起動し直す
-        for n in (pkg + ".track", pkg + ".lights", pkg + ".usdkit", pkg + ".usdproxy", __name__, pkg + ".rigbake",
+        ml = pkg + ".matlang"
+        for n in (ml + ".units", ml + ".schema", ml + ".graph", ml + ".bake", ml + ".dicts", ml,
+                  pkg + ".track", pkg + ".lights", pkg + ".usdkit", pkg + ".usdproxy", __name__, pkg + ".rigbake",
                   h.__name__, pkg + ".ui"):
             if n in sys.modules:
                 importlib.reload(sys.modules[n])

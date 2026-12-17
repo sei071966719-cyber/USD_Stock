@@ -152,8 +152,8 @@
   - `diff_stage.py` … 2 つの USD の差（prim・xform・点・スキン・時間サンプル）。既存の usdchecker も通す
   - `diff_image.py` … 同条件レンダーの差分（平均・最大・差分画像）
 - **テスト用プロジェクト**（ユーザーのプロジェクトは触らない）
-  - Unity: `C:\Users\seiya719\StockPasteUSD\_test\unity\SPU_Test_URP`（6000.6.9f1）、必要なら HDRP 版も
-  - Unreal: `...\_test\unreal\SPU_Test`（5.7）
+  - Unity: `D:\StockPasteUSD\_test\unity\SPU_Test_URP`（6000.6.9f1）、必要なら HDRP 版も
+  - Unreal: `D:\StockPasteUSD\_test\unreal\SPU_Test`（5.7）
   - 両方に dcc-mcp ブリッジと Stock Paste USD を入れる
 
 ---

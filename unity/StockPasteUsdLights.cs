@@ -51,6 +51,7 @@ namespace StockPasteUsd
             string up = S(j, "up_axis") ?? "Y";
             float mpu = (float)N(j, "meters_per_unit", 0.01);
             string pipe = Pipeline();
+            RemoveImportedLights(root);
             int made = 0; var skipped = new List<string>();
             foreach (var o in list)
             {
@@ -65,6 +66,28 @@ namespace StockPasteUsd
             }
             Debug.Log("[StockPasteUSD] ライトを作りました（" + pipe + "）: " + made + " 個" + (skipped.Count > 0 ? "  作れなかったもの: " + string.Join(", ", skipped) : ""));
             return made;
+        }
+
+        /// <summary>USD の読み込み（com.unity.importer.usd）が UsdLux から作ったライトを消す。lights.json から作り直すので、
+        /// 残すと同じライトが 2 つになり明るさが足し算になる（2026-12-17 Unity 6000.6 で確認: 「名前/light」が強さ 1 で残っていた）。
+        /// ライトだけの空になったオブジェクトも消す</summary>
+        static void RemoveImportedLights(GameObject root)
+        {
+            foreach (var lt in root.GetComponentsInChildren<Light>(true))
+            {
+                var g = lt.gameObject;
+                foreach (var extra in g.GetComponents<Component>())
+                    if (extra != null && extra != lt && !(extra is Transform) && extra.GetType().Name.Contains("AdditionalLightData"))
+                        UnityEngine.Object.DestroyImmediate(extra);
+                UnityEngine.Object.DestroyImmediate(lt);
+                // 空になったオブジェクトを、親に向かって消す（読み込みは「ライト名/light」の 2 段で作る）
+                while (g != null && g != root && g.transform.childCount == 0 && g.GetComponents<Component>().Length == 1)
+                {
+                    var parent = g.transform.parent ? g.transform.parent.gameObject : null;
+                    UnityEngine.Object.DestroyImmediate(g);
+                    g = parent;
+                }
+            }
         }
 
         static Vector3 Conv(double x, double y, double z, string up) =>
@@ -125,6 +148,8 @@ namespace StockPasteUsd
                 SetAreaSize(go, lt, (float)w, (float)h);
                 if (pipe == "hdrp") { intensity = (float)N(ph, "nit", q * KLm); unit = "Nits"; } else intensity = (float)q;
                 if (pipe != "hdrp") Debug.Log("[StockPasteUSD] Unity: 面光源 " + name + " は Built-in / URP ではベイク専用です");
+                // 既定の range 10 m だと HDRP の減衰の窓で 9 m 先が 0.6 倍に落ちる（実測 _test\matrix\lights_unity_hdrp.md）。点光源と同じく 100 m
+                lt.range = Mathf.Max(lt.range, 100f);
             }
             else
             {

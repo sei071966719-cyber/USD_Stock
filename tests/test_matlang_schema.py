@@ -137,6 +137,79 @@ def test_params_match_openpbr_count_and_json_safe():
     json.dumps(schema.upgrade(V1))
 
 
+def test_v2_only_comes_back_through_v1_view():
+    v2 = schema.upgrade({"name": "wax"})
+    schema.set_value(v2, "subsurface_weight", 0.7)
+    back = schema.upgrade(schema.to_v1(v2))
+    assert back["subsurface_weight"] == {"value": 0.7} and "_v2_only" not in back
+    assert schema.extras(v2) == schema.extras(schema.to_v1(v2)) == {"subsurface_weight": {"value": 0.7}}
+
+
+def test_dict_std_matches_materialx_translation():
+    from stock_paste_usd.matlang import dict_std
+    vals = {"subsurface": 1.0, "subsurface_radius": [1.0, 0.4, 0.2], "subsurface_scale": 0.5,
+            "thin_film_thickness": 400.0, "coat_IOR": 1.5, "thin_walled": True}
+    v2 = dict_std.read_std(lambda s: (vals[s], None) if s in vals else None, scene_mpu=0.01)   # Maya（cm）
+    assert v2["subsurface_radius"] == {"value": 0.5}                    # std の scale → OpenPBR の radius（cm）
+    assert v2["subsurface_radius_scale"] == {"value": [1.0, 0.4, 0.2]}  # std の radius（色） → radius_scale
+    assert abs(v2["thin_film_thickness"]["value"] - 0.4) < 1e-12        # nm → µm（× 0.001）
+    assert v2["thin_film_weight"] == {"value": 1.0}
+    # Blender（m）なら 0.5m = 50cm
+    assert abs(dict_std.read_std(lambda s: (vals[s], None) if s in vals else None, 1.0)["subsurface_radius"]["value"]
+               - 50.0) < 1e-9
+    back = {s: v for s, v, _ in dict_std.write_std(v2, 0.01)}
+    for k, v in vals.items():
+        assert back[k] == v or abs(float(back[k]) - float(v)) < 1e-9, (k, back[k], v)
+    # 薄膜が効いていない → 厚み 0、効いていて厚みが無い → OpenPBR 既定 0.5µm = 500nm
+    assert dict(((s, v) for s, v, _ in dict_std.write_std({"thin_film_weight": {"value": 0.0},
+                                                            "thin_film_thickness": {"value": 0.3}}, 0.01)))[
+        "thin_film_thickness"] == 0.0
+    assert dict(((s, v) for s, v, _ in dict_std.write_std({"thin_film_weight": {"value": 1.0}}, 0.01)))[
+        "thin_film_thickness"] == 500.0
+    assert dict_std.camel("coat_IOR") == "coatIOR" and dict_std.camel("subsurface_scale") == "subsurfaceScale"
+
+
+def test_graph_evaluate_and_simplify():
+    from stock_paste_usd.matlang import graph as G
+    img = G.image({"file": "a.png", "ch": "rgb"})
+    # 反転・チャンネルの取り出しは画像 1 枚に畳める
+    s = G.simplify({"type": "extract", "index": 1, "in": {"type": "invert", "in": img}})
+    assert s["type"] == "image" and s["tex"]["invert"] is True and s["tex"]["ch"] == "g"
+    assert img["tex"].get("invert") is None          # 元は変えない
+    lay2 = G.simplify({"type": "spu:layer", "layers": [{"in": img}, {"in": img, "mode": "multiply"}]})
+    assert lay2["type"] == "multiply" and lay2["in1"]["type"] == "image"      # 同じ意味の形にそろえる
+    assert G.is_trivial(s) and not G.is_trivial({"type": "spu:ramp", "keys": [[0, 0]]})
+    ramp = {"type": "spu:ramp", "in": {"type": "texcoord", "index": 0}, "interp": "linear",
+            "keys": [[0.0, [1, 0, 0]], [1.0, [0, 0, 1]]]}
+    assert G.evaluate(ramp, uv=(0.25, 0)) == [0.75, 0.0, 0.25]
+    assert G.evaluate(dict(ramp, interp="constant"), uv=(0.6, 0)) == [1.0, 0.0, 0.0]
+    lay = {"type": "spu:layer", "layers": [{"in": [0.5, 0.5, 0.5]}, {"in": [0.5, 1, 0], "mode": "multiply", "alpha": 1.0}]}
+    assert G.evaluate(lay) == [0.25, 0.5, 0.0]
+    hsv = G.evaluate({"type": "hsvadjust", "in": [1, 0, 0], "amount": [1.0 / 3, 1.0, 0.5]})
+    assert all(abs(a - b) < 1e-9 for a, b in zip(hsv, [0.0, 0.5, 0.0]))      # 赤を 120° → 緑、明るさ半分
+    # space: その色空間で計算して戻す（ここでは 2 倍の空間 → 値を 2 倍 → 計算 → 半分）
+    conv = lambda c, s, d: [x * 2 for x in c] if d == "x2" else [x / 2 for x in c]  # noqa: E731
+    hv = G.evaluate({"type": "hsvadjust", "in": [0.25, 0.25, 0.25], "amount": [0, 1, 1], "space": "x2"}, convert=conv)
+    assert hv == [0.25, 0.25, 0.25]
+    cl = G.evaluate({"type": "clamp", "in": [0.75, 0.75, 0.75], "space": "x2"}, convert=conv)
+    assert cl == [0.5, 0.5, 0.5]          # 1.5 で切られて 1.0 → 戻して 0.5
+    assert G.validate(ramp) == [] and G.validate({"type": "spu:ramp", "keys": [[2.0, 0]]})
+    assert G.has_untranslatable({"type": "mix", "fg": {"type": "spu:bake"}, "bg": 0, "mix": 0.5})
+    images = list(G.iter_images({"type": "spu:layer", "layers": [{"in": img}, {"in": img, "alpha": img}]}))
+    assert len(images) == 3
+
+
+def test_graph_color_constants_are_converted():
+    from stock_paste_usd.matlang import graph as G
+    n = {"type": "spu:layer", "layers": [{"in": [1, 1, 1]}, {"in": {"type": "spu:ramp", "keys": [[0, [1, 0, 0]]],
+                                                                       "in": {"type": "texcoord"}}, "mode": "multiply"}]}
+    G.convert_colors(n, lambda c: [x * 2 for x in c])
+    assert n["layers"][0]["in"] == [2, 2, 2] and n["layers"][1]["in"]["keys"][0][1] == [2, 0, 0]
+    m = {"type": "multiply", "in1": {"type": "constant", "value": [1, 1, 1]}, "in2": [0.5, 0.5, 0.5]}
+    G.convert_colors(m, lambda c: [x * 2 for x in c])
+    assert m["in1"]["value"] == [2, 2, 2] and m["in2"] == [0.5, 0.5, 0.5]     # ゲインは変換しない
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

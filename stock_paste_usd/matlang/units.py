@@ -36,6 +36,19 @@ LENGTH_PARAMS = ("subsurface_radius", "transmission_depth")
 # ---------------------------------------------------------------------------------------------
 DISPLAY_NITS_PER_UNIT = 1000.0
 
+# ---------------------------------------------------------------------------------------------
+# 発光の実測（P3、2026-12-16）。正投影のカメラで発光平面を正面から撮り、画素値（リニア）を測った。
+#   シーン: _test\calib\emit_maya.ma（make_emit_maya.py）、測定: _test\tools\measure_emit.py、
+#   記録: _test\matrix\units_emission.md
+#   - Maya 2026 Arnold: aiStandardSurface emission 1.0 → 1.000 / 0.5 → 0.500、
+#                       openPBRSurface emissionLuminance 500 → 0.500（= 1000 nits が 1.0。上の基準どおり）
+#   - Blender 5.2 Cycles（貼り付け後）: Strength 1.0 → 0.999 / 0.5 → 0.500（基準どおり）
+#   - 3ds Max 2026 Arnold（貼り付け後）: ai_standard_surface 1.0 → 1.000 / 0.5 → 0.500（基準どおり）
+#   - 3ds Max 2026 OpenPBR_Material を Arnold で: weight 1 × luminance 1000 → 2.094、100 → 0.209、500 → 1.048、2000 → 4.20
+#     （線形。画素値 1.0 = 477.7 nits。Maya の openPBRSurface とは違う。原因は不明 → 実測値で合わせる）
+# ---------------------------------------------------------------------------------------------
+MAX_OPENPBR_ARNOLD_NITS_PER_UNIT = 1000.0 / 2.0935
+
 # まだ実測で確かめていない値の名前（P3 で実測したら消す）
 PROVISIONAL = set()
 

@@ -260,6 +260,10 @@ def import_usd(path, mats, o):
             pass
         out.append(geo.name())
     if tr and (tr["cameras"] or tr["locators"]):
+        oc = [C["name"] for C in tr["cameras"] if C.get("ortho")]
+        if oc:
+            # Nuke の正投影（projection_mode）の幅の決まり方を確かめていないので、透視のまま入れる（v4.0 の制限）
+            core.notify("正投影のカメラは Nuke では透視のカメラとして入れます（画が違います）: %s" % ", ".join(oc[:5]), error=True)
         out += build_track_nodes(tr, anchor=geo, stock_name=stock.name if stock else None)
     for n in nuke.selectedNodes():
         n.setSelected(False)

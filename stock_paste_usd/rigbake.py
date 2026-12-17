@@ -263,16 +263,6 @@ def _sample(nodes, frames, weight_plugs, point_shapes):
     return W, B, P
 
 
-def _moves(ms, tol=1e-6):
-    m0 = ms[0]
-    for m in ms[1:]:
-        for i in range(4):
-            for j in range(4):
-                if abs(m.getElement(i, j) - m0.getElement(i, j)) > tol * (1.0 + (abs(m0.getElement(3, 0)) + abs(m0.getElement(3, 1)) + abs(m0.getElement(3, 2)) if i == 3 else 0.0)):
-                    return True
-    return False
-
-
 def _same(a, b, tol=1e-4):
     scale = 1.0 + abs(a.getElement(3, 0)) + abs(a.getElement(3, 1)) + abs(a.getElement(3, 2))
     return all(abs(a.getElement(i, j) - b.getElement(i, j)) <= tol * (scale if i == 3 else 1.0)
@@ -379,7 +369,7 @@ def write(path, pl, frames, keep_nodes=(), usd_prims_for=None):
     pl: plan() の結果。frames: (開始, 終了) または None（今のフレームだけ）。
     keep_nodes: 消してはいけないノード（カメラ・ロケーター）。usd_prims_for: host_maya._usd_prims_for
     """
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
+    from pxr import Gf, Usd, UsdGeom, UsdSkel, Vt
 
     t_all = time.time()
     roots = pl["roots"]
@@ -481,8 +471,14 @@ def write(path, pl, frames, keep_nodes=(), usd_prims_for=None):
         for a in _ancestors_of(t):
             if a not in anc_c:
                 anc_c.append(a)
+    # コントローラー（NURBS カーブ）: 動かすボーンを決めるために一緒にサンプリングする
+    try:
+        ctrls = _find_controls(roots)
+    except Exception as e:
+        core.log("コントローラーを調べられません: %s" % e)
+        ctrls = []
     sample_nodes = []
-    for n in list(bones) + plain_xf + skin_xf + anc_c:
+    for n in list(bones) + plain_xf + skin_xf + anc_c + [c for c, _ in ctrls]:
         if n not in sample_nodes:
             sample_nodes.append(n)
     with _TimeGuard():
@@ -716,6 +712,15 @@ def write(path, pl, frames, keep_nodes=(), usd_prims_for=None):
             T = Usd.TimeCode.Default() if t is None else Usd.TimeCode(t)
             wa.Set(Vt.FloatArray([float(Bw[wi][row] * env) for _, wi, env in keys]), T)
 
+    # ---- コントローラー: 形（スケルトンの空間・バインドの姿勢）と、動かすボーン（貼る側でボーンに形を付ける）
+    controls = []
+    if ctrls:
+        try:
+            controls = _controls_data(ctrls, [b for b in order if b != ROOT], Wd, rows, bind, jpath, to_skel)
+        except Exception as e:
+            core.log("コントローラーを書けません: %s" % e)
+            controls = []
+
     sb = UsdSkel.BindingAPI.Apply(skel.GetPrim())
     sb.CreateAnimationSourceRel().SetTargets([anim.GetPath()])
     rb = UsdSkel.BindingAPI.Apply(root_prim)
@@ -869,9 +874,165 @@ def write(path, pl, frames, keep_nodes=(), usd_prims_for=None):
              "消したプリム %d（サンプリング %.2fs / 確認 %.2fs / 全体 %.2fs）"
              % (len(tokens), len(rows), n_skin, n_rigid, n_bs, n_point, removed,
                 t_sample, t_check, time.time() - t_all))
+    if ctrls:
+        core.log("コントローラー: %d 個中 %d 個をボーンに付けて書きました（動かすボーンが分からないものは書きません）"
+                 % (len(ctrls), len(controls)))
     return {"bones": len(tokens), "frames": len(rows), "skin": n_skin, "rigid": n_rigid, "blendshapes": n_bs,
             "point": n_point, "removed": removed, "sample_s": t_sample, "check_s": t_check,
-            "total_s": time.time() - t_all}
+            "total_s": time.time() - t_all, "controls": controls,
+            "controls_space": {"meters_per_unit": mpu, "up_axis": UsdGeom.GetStageUpAxis(stage),
+                               "skel_xform": [float(Ws[i][j]) for i in range(4) for j in range(4)],
+                               # ジョイントのバインド（スケルトンの空間）: 貼る側でボーンとの対応（軸・単位の違い）を求める
+                               "bind": {jpath(b): [to_skel(bind[b]).getElement(i, j) for i in range(4) for j in range(4)]
+                                        for b in order if b in bind}} if controls else None}
+
+
+# --------------------------------------------------------------------------------------
+# コントローラー（NURBS カーブ）→ 動かすボーンと形
+# --------------------------------------------------------------------------------------
+def _find_controls(roots):
+    """roots の下の、NURBS カーブを持つ変換ノード（コントローラー）: [(変換, [カーブのシェイプ])]"""
+    out = {}
+    for r in roots:
+        for s in cmds.listRelatives(r, allDescendents=True, fullPath=True, type="nurbsCurve") or []:
+            if cmds.getAttr(s + ".intermediateObject"):
+                continue
+            x = s.rsplit("|", 1)[0]
+            out.setdefault(x, []).append(s)
+    return sorted(out.items())
+
+
+def _linked_bones(ctrl, bset):
+    """コントローラーが動かすボーンの候補（コンストレイン・直接のつなぎ）。
+    ctrl とその子（IK ハンドル・オフセットのロケーターなど）をターゲットにしたコンストレインの、拘束されるノード"""
+    found = []
+    srcs = [ctrl] + [n for n in (cmds.listRelatives(ctrl, allDescendents=True, fullPath=True, type="transform") or [])
+                     if not cmds.listRelatives(n, shapes=True, type="nurbsCurve")]
+    for con in set(cmds.listConnections(srcs, s=False, d=True, type="constraint") or []):
+        # 拘束されるノード = constraintParentInverseMatrix の入力（無ければコンストレインの親）
+        tgt = cmds.listConnections(con + ".constraintParentInverseMatrix", s=True, d=False) if \
+            cmds.attributeQuery("constraintParentInverseMatrix", node=con, exists=True) else None
+        if not tgt:
+            tgt = cmds.listRelatives(con, parent=True)
+        for t in cmds.ls(tgt or [], long=True):
+            if t in bset and t not in found:
+                found.append(t)
+    # 直接のつなぎ（ctrl.rotate → joint.rotate、間に unitConversion などが 2 段まで）
+    level = [ctrl]
+    seen = set(level)
+    for _ in range(3):
+        nxt = []
+        for n in level:
+            for d in cmds.listConnections(n, s=False, d=True, skipConversionNodes=True) or []:
+                dl = _long(d)
+                if dl in seen:
+                    continue
+                seen.add(dl)
+                if dl in bset:
+                    if dl not in found:
+                        found.append(dl)
+                elif cmds.nodeType(d) in ("unitConversion", "multiplyDivide", "plusMinusAverage", "decomposeMatrix",
+                                          "multMatrix", "composeMatrix", "blendColors", "pairBlend"):
+                    nxt.append(dl)
+        level = nxt
+    return found
+
+
+def _rigid_err(Wc, Wb, rows):
+    """コントローラーとボーンの相対の変換が、どれだけ一定か（行列の要素の差の最大。移動は cm）"""
+    rel0 = Wc[rows[0]] * Wb[rows[0]].inverse()
+    e = 0.0
+    for r in rows[1:]:
+        rel = Wc[r] * Wb[r].inverse()
+        for i in range(4):
+            for j in range(3):
+                e = max(e, abs(rel.getElement(i, j) - rel0.getElement(i, j)) * (0.1 if i == 3 else 1.0))
+    return e
+
+
+def _moves(W, rows):
+    return any(not _same(W[rows[0]], W[r]) for r in rows[1:])
+
+
+def _controls_data(ctrls, bones, Wd, rows, bind, jpath, to_skel):
+    bset = set(bones)
+    step = max(1, len(rows) // 24)
+    chk = sorted(set([0] + rows[::step] + [rows[-1]]))
+    out = []
+    for ctrl, shapes in ctrls:
+        if ctrl not in Wd:
+            continue
+        cand = _linked_bones(ctrl, bset)
+        how = "link"
+        if cand:
+            # 候補の中で一番いっしょに動くもの
+            cand.sort(key=lambda b: _rigid_err(Wd[ctrl], Wd[b], chk))
+            b = cand[0]
+        else:
+            # つなぎが見つからない: 一緒に動く（相対が一定な）動くボーンのうち、一番近いもの。動きが無ければ付けない
+            if len(chk) < 3 or not _moves(Wd[ctrl], chk):
+                continue
+            pc = om.MPoint(Wd[ctrl][0].getElement(3, 0), Wd[ctrl][0].getElement(3, 1), Wd[ctrl][0].getElement(3, 2))
+            best = None
+            for b_ in bones:
+                if b_ not in Wd or not _moves(Wd[b_], chk) or _rigid_err(Wd[ctrl], Wd[b_], chk) > 1e-3:
+                    continue
+                pb = om.MPoint(Wd[b_][0].getElement(3, 0), Wd[b_][0].getElement(3, 1), Wd[b_][0].getElement(3, 2))
+                d = pc.distanceTo(pb)
+                if best is None or d < best[0]:
+                    best = (d, b_)
+            if best is None:
+                continue
+            b = best[1]
+            how = "rigid"
+        if b not in bind:
+            continue
+        # 今のフレーム（行 0）のカーブのワールドの点 → ボーンのローカル → バインドの姿勢のスケルトンの空間
+        to_bind = Wd[b][0].inverse() * bind[b]
+        M = to_skel(to_bind)
+        curves = []
+        for s in shapes:
+            fn = om.MFnNurbsCurve(_dag(s))
+            cvs = fn.cvPositions(om.MSpace.kWorld)
+            pts = [[p.x, p.y, p.z] for p in (om.MPoint(c) * M for c in cvs)]
+            # 折れ線（NURBS を描けない読み込み側用）: スパンごとに 8 点
+            n_poly = max(8, fn.numSpans * 8)
+            lo, hi = fn.knotDomain
+            poly = []
+            for i in range(n_poly + (0 if fn.form == om.MFnNurbsCurve.kPeriodic else 1)):
+                q = om.MPoint(fn.getPointAtParam(lo + (hi - lo) * i / float(n_poly), om.MSpace.kWorld)) * M
+                poly.append([q.x, q.y, q.z])
+            curves.append({"degree": fn.degree, "periodic": fn.form == om.MFnNurbsCurve.kPeriodic,
+                           "knots": list(fn.knots()), "cvs": pts, "poly": poly})
+        col = _curve_color(ctrl, shapes)
+        out.append({"name": ctrl.split("|")[-1].split(":")[-1], "path": ctrl, "joint": jpath(b), "how": how,
+                    "color": col, "curves": curves})
+    return out
+
+
+_INDEX_COLORS = {4: (0.6, 0.0, 0.16), 6: (0.0, 0.0, 1.0), 13: (1.0, 0.0, 0.0), 14: (0.0, 1.0, 0.0), 15: (0.0, 0.25, 0.6),
+                 17: (1.0, 1.0, 0.0), 18: (0.39, 0.86, 1.0), 20: (1.0, 0.69, 0.69), 21: (0.89, 0.67, 0.47),
+                 22: (1.0, 1.0, 0.39), 23: (0.0, 0.6, 0.33), 9: (0.78, 0.0, 0.78), 12: (0.6, 0.15, 0.0)}
+
+
+def _curve_color(ctrl, shapes):
+    """Maya の表示色（描画のオーバーライド。シェイプが優先）。無ければ None"""
+    for n in list(shapes) + [ctrl]:
+        try:
+            if not cmds.getAttr(n + ".overrideEnabled"):
+                continue
+            if cmds.attributeQuery("overrideRGBColors", node=n, exists=True) and cmds.getAttr(n + ".overrideRGBColors"):
+                return [round(v, 4) for v in cmds.getAttr(n + ".overrideColorRGB")[0]]
+            idx = cmds.getAttr(n + ".overrideColor")
+            if idx in _INDEX_COLORS:
+                return list(_INDEX_COLORS[idx])
+            try:
+                return [round(v, 4) for v in cmds.colorIndex(idx, q=True)]
+            except Exception:
+                return None
+        except Exception:
+            continue
+    return None
 
 
 def _freeze_plain(prim, m, maya_m, static_m, times, ps):
@@ -1101,7 +1262,7 @@ def _xf_normals(ns, M):
 def _freeze_mesh(prim, M, pts=None, orig_fn=None, samples=None):
     """メッシュの形を M（メッシュのローカル → スケルトンの空間）で移す。pts: 新しい点（スキン前の形）、
     orig_fn: 法線を取るメッシュ（スキン前の形）、samples: [(時刻, 点)] 毎フレームの点"""
-    from pxr import Usd, UsdGeom, Vt
+    from pxr import Usd, UsdGeom
     mesh = UsdGeom.Mesh(prim)
     pa = mesh.GetPointsAttr()
     if samples:

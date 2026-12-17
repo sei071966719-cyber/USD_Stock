@@ -20,7 +20,6 @@ import shutil
 import time
 import traceback
 
-import substance_painter.event as EV
 import substance_painter.export as EX
 import substance_painter.layerstack as LS
 import substance_painter.project as PJ
@@ -464,7 +463,6 @@ def apply_materials(mats, only=None):
             by_key.setdefault(usdkit.nkey(cm["name"]), cm)
     res, report, done = _Resources(), [], 0
     CT = LS.ChannelType
-    workflow = None
     for ts in TS.all_texture_sets():
         name = _tsn(ts)
         if only is not None and name not in only:

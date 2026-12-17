@@ -119,9 +119,12 @@ def upgrade(cm):
         return out
     out = {}
     for k, v in cm.items():
-        if k == "emission_weight":
+        if k in ("emission_weight", "_v2_only"):
             continue
         out[V1_RENAME.get(k, k)] = copy.deepcopy(v)
+    # to_v1 で退避した v2 だけの値を戻す（ホストが読み書きしたものが優先）
+    for k, v in (cm.get("_v2_only") or {}).items():
+        out.setdefault(k, copy.deepcopy(v))
 
     # 発光: 単位なしの強さ → nits（1.0 = 1000 nits。units.DISPLAY_NITS_PER_UNIT の出典参照）
     ew = cm.get("emission_weight")
@@ -163,6 +166,15 @@ def to_v1(cm):
     if extra:
         out["_v2_only"] = extra
     return out
+
+
+def extras(cm):
+    """v1 の 19 項目に無い v2 のパラメータ。v1 の写し（"_v2_only"）でも v2 の cm でも同じように取り出す"""
+    if not isinstance(cm, dict):
+        return {}
+    if version(cm) >= 2:
+        return {k: v for k, v in cm.items() if k in KIND and k not in V2_RENAME and k not in V1_NAMES}
+    return dict(cm.get("_v2_only") or {})
 
 
 def for_host(cm, host_module):
