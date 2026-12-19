@@ -266,7 +266,10 @@ def read_track(usd_path, include_plain_xforms=True):
             fit = prim.GetAttribute(FIT_ATTR)
             res = prim.GetAttribute(RES_ATTR)
             pa = prim.GetAttribute(PA_ATTR)
+            pj = cam.GetProjectionAttr().Get()
             C = {"name": prim.GetName(), "path": str(prim.GetPath()),
+                 # 正投影なら hap / vap は見える範囲の幅・高さ（ワールドの mm）
+                 "ortho": str(pj) == "orthographic",
                  "order": _rot_order_of(UsdGeom.Xformable(prim)) or DEFAULT_ORDER,
                  "fit": str(fit.Get()) if fit and fit.HasAuthoredValue() else None,
                  "res": [int(v) for v in res.Get()] if res and res.HasAuthoredValue() else None,
@@ -616,7 +619,9 @@ def write_track(path, items, src_up=None, frames=None, fps=None, create=None):
                  "vo": cam.CreateVerticalApertureOffsetAttr(), "cr": cam.CreateClippingRangeAttr()}
             for a in A.values():
                 a.Clear()
-            cam.CreateProjectionAttr().Set(UsdGeom.Tokens.perspective)
+            # 正投影: hap / vap は「見える範囲の幅・高さ（ワールドの mm）」。USD の正投影は見える幅 = アパーチャ × 0.1 シーン単位
+            # （Gf.Camera.APERTURE_UNIT = 0.1。2026-12-17 pxr で実測: アパーチャ 260 → 幅 26）なので、透視と同じ変換で書ける
+            cam.CreateProjectionAttr().Set(UsdGeom.Tokens.orthographic if it.get("ortho") else UsdGeom.Tokens.perspective)
             static = len(it["samples"]) == 1 or all(
                 all(abs(smp[k] - it["samples"][0][k]) <= 1e-9 * max(1.0, abs(smp[k]))
                     for k in ("focal", "hap", "vap", "hoff", "voff", "near", "far")) for smp in it["samples"])

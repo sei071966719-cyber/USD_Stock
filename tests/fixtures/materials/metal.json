@@ -1,0 +1,1 @@
+{"schema": 2, "units": {"length": "cm", "thin_film": "um", "luminance": "nit"}, "name": "fx_metal", "base_color": {"value": [0.95, 0.64, 0.54]}, "base_metalness": {"value": 1.0}, "specular_roughness": {"value": 0.25}, "specular_roughness_anisotropy": {"value": 0.4}, "specular_color": {"value": [1.0, 0.95, 0.9]}}

@@ -229,10 +229,6 @@ def spot_from_blender(spot_size, spot_blend):
 # --------------------------------------------------------------------------------------
 # レンダラーごとの値（貼る側）。l は read_lights の結果（長さ・面積はメートル）
 # --------------------------------------------------------------------------------------
-def _ex(l):
-    return 2.0 ** float(l.get("exposure") or 0.0)
-
-
 def arnold_values(l, mpu, q=None):
     """Arnold のライト（Maya の aiAreaLight など・3ds Max の Arnold_Light）: {'intensity','exposure','normalize'}
     mpu: Arnold が使う長さの単位（Maya は内部単位の cm = 0.01、3ds Max はシステム単位）"""

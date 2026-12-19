@@ -260,6 +260,10 @@ def import_usd(path, mats, o):
             pass
         out.append(geo.name())
     if tr and (tr["cameras"] or tr["locators"]):
+        oc = [C["name"] for C in tr["cameras"] if C.get("ortho")]
+        if oc:
+            # Nuke の正投影（projection_mode）の幅の決まり方を確かめていないので、透視のまま入れる（v4.0 の制限）
+            core.notify("正投影のカメラは Nuke では透視のカメラとして入れます（画が違います）: %s" % ", ".join(oc[:5]), error=True)
         out += build_track_nodes(tr, anchor=geo, stock_name=stock.name if stock else None)
     for n in nuke.selectedNodes():
         n.setSelected(False)
@@ -409,9 +413,9 @@ def show_window():
 
 def startup():
     m = nuke.menu("Nuke").addMenu("Stock USD")
-    m.addCommand("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()")
-    m.addCommand("最新のストックをペースト", "import stock_paste_usd.core as c; c.paste_latest()")
+    m.addCommand("Stock Selection", "import stock_paste_usd.core as c; c.stock_copy()")
+    m.addCommand("Paste Latest", "import stock_paste_usd.core as c; c.paste_latest()")
     m.addSeparator()
-    m.addCommand("3D トラッキングの設定...", "import stock_paste_usd.host_nuke as h; h.track_settings()")
-    m.addCommand("Stock Paste USD ウィンドウ...", "import stock_paste_usd.host_nuke as h; h.show_window()")
+    m.addCommand("Tracking Settings…", "import stock_paste_usd.host_nuke as h; h.track_settings()")
+    m.addCommand("Library…", "import stock_paste_usd.host_nuke as h; h.show_window()")
     core.init(__import__(__name__, fromlist=["x"]))

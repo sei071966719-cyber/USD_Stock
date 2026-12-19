@@ -1,4 +1,4 @@
-// Stock Paste USD - Unity Editor 用（ペースト後のマテリアル組み立て）
+﻿// Stock Paste USD - Unity Editor 用（ペースト後のマテリアル組み立て）
 // ストックの materials.json（Stock Paste USD 共通のマテリアル情報）から、プロジェクトのレンダーパイプラインに合った
 // Lit マテリアルを作り直す。
 //   * URP: Universal Render Pipeline/Lit   * HDRP: HDRP/Lit   * Built-in: Standard
@@ -215,6 +215,59 @@ namespace StockPasteUsd
         /// 元のツールは sRGB の画像の値をリニアに直してから使うので、Unity でも同じに読まないと値がずれる</summary>
         static bool DataSrgb(Tex t) => t != null && t.cs != null && t.cs.IndexOf("srgb", StringComparison.OrdinalIgnoreCase) >= 0;
 
+        /// <summary>色の画像が sRGB（ガンマ）か。raw / lin_* / acescg（ノード層の焼いた EXR など）はリニア</summary>
+        static bool ColorSrgb(Tex t)
+        {
+            var cs = (t?.cs ?? "srgb_texture").ToLowerInvariant();
+            return !(cs == "raw" || cs.StartsWith("lin") || cs.StartsWith("aces"));
+        }
+
+        // ACEScg（AP1）→ リニア Rec.709 の行列。stock_paste_usd/usdkit.py の AP1_TO_709 と同じ値（ACES の公開値、白色点の順応込み）
+        static readonly float[,] Ap1To709 = { { 1.70505f, -0.62179f, -0.08326f }, { -0.13026f, 1.14080f, -0.01055f }, { -0.02400f, -0.12897f, 1.15297f } };
+
+        /// <summary>色の画像を読む。ACEScg の画像（Maya のノード層を焼いた EXR）は、Unity が色空間を持てないので
+        /// Rec.709 に直したコピー（名前_rec709.exr）を作って読む</summary>
+        static Texture2D LoadColor(string assetPath, Tex t)
+        {
+            var cs = (t?.cs ?? "").ToLowerInvariant();
+            if (cs == "acescg" && assetPath != null && File.Exists(assetPath))
+            {
+                try { assetPath = ConvertAp1(assetPath); }
+                catch (Exception e) { Debug.LogWarning("[StockPasteUSD] ACEScg の画像を Rec.709 に直せません（そのまま使います）: " + Path.GetFileName(assetPath) + ": " + e.Message); }
+            }
+            return LoadTex(assetPath, ColorSrgb(t), false);
+        }
+
+        static string ConvertAp1(string assetPath)
+        {
+            var alt = Path.Combine(Path.GetDirectoryName(assetPath), Path.GetFileNameWithoutExtension(assetPath) + "_rec709.exr").Replace('\\', '/');
+            if (File.Exists(alt) && File.GetLastWriteTimeUtc(alt) >= File.GetLastWriteTimeUtc(assetPath)) return alt;
+            var imp = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+            if (imp == null) { AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport); imp = AssetImporter.GetAtPath(assetPath) as TextureImporter; }
+            if (imp == null) return assetPath;
+            if (!imp.isReadable || imp.sRGBTexture || imp.textureCompression != TextureImporterCompression.Uncompressed)
+            {
+                imp.isReadable = true; imp.sRGBTexture = false; imp.textureCompression = TextureImporterCompression.Uncompressed;
+                imp.SaveAndReimport();
+            }
+            var src = AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
+            var px = src.GetPixels();
+            for (int i = 0; i < px.Length; i++)
+            {
+                var c = px[i];
+                px[i] = new Color(Ap1To709[0, 0] * c.r + Ap1To709[0, 1] * c.g + Ap1To709[0, 2] * c.b,
+                                  Ap1To709[1, 0] * c.r + Ap1To709[1, 1] * c.g + Ap1To709[1, 2] * c.b,
+                                  Ap1To709[2, 0] * c.r + Ap1To709[2, 1] * c.g + Ap1To709[2, 2] * c.b, c.a);
+            }
+            var dst = new Texture2D(src.width, src.height, TextureFormat.RGBAFloat, false, true);
+            dst.SetPixels(px); dst.Apply();
+            File.WriteAllBytes(alt, dst.EncodeToEXR(Texture2D.EXRFlags.OutputAsFloat | Texture2D.EXRFlags.CompressZIP));
+            UnityEngine.Object.DestroyImmediate(dst);
+            Want[alt] = (false, false);
+            AssetDatabase.ImportAsset(alt, ImportAssetOptions.ForceSynchronousImport);
+            return alt;
+        }
+
         static string Resolve(string stockAssetDir, string file, string tile)
         {
             if (string.IsNullOrEmpty(file)) return null;
@@ -237,9 +290,43 @@ namespace StockPasteUsd
         // 先に使うテクスチャと設定（sRGB / リニア / ノーマルマップ）を集め、設定済みの状態で 1 回だけ、まとめて読み込む
         internal static readonly Dictionary<string, (bool srgb, bool normal)> Want = new Dictionary<string, (bool, bool)>();
 
+        /// <summary>貼り付けで画像をプロジェクトに入れる前（AssetDatabase.Refresh の前）に、各画像の使い方（sRGB / リニア / ノーマル）を決めておく。
+        /// 決めずに Refresh すると既定の設定で 1 回読み込み、マテリアルを組むときに設定を変えてもう 1 回読み込む（実リグ 22 枚・549 MB で
+        /// 初めての貼り付けが 13.5 秒 → 決めておくと 6 秒。2026-12-19 実測）</summary>
+        internal static void PrepareTextureRoles(string stockAssetDir)
+        {
+            Want.Clear();
+            var mats = LoadMatsForTextures(stockAssetDir);
+            if (mats != null) CollectWant(mats, stockAssetDir);
+        }
+
+        // Apply と同じ手順で materials.json を読み、テクスチャの場所を決めたもの（Want を集めるためだけ。マテリアルは作らない）
+        static Dictionary<string, object> LoadMatsForTextures(string stockAssetDir)
+        {
+            var jsonPath = Path.Combine(stockAssetDir, "materials.json");
+            if (!File.Exists(jsonPath)) return null;
+            var root0 = ParseJson(File.ReadAllText(jsonPath));
+            var v2 = D(root0, "materials_v2");
+            var src0 = v2 != null && v2.Count > 0 ? v2 : D(root0, "materials");
+            if (src0 == null || src0.Count == 0) return null;
+            var mats = new Dictionary<string, object>();
+            foreach (var kv in src0)
+                if (kv.Value is Dictionary<string, object> d) mats[kv.Key] = MatLang.ToV1(MatLang.NativeFor(MatLang.Upgrade(d), "unity"));
+            FallbackToSource(mats, stockAssetDir);
+            DropMissingTextures(mats, stockAssetDir);
+            ApproximateSubsurface(mats);
+            return mats;
+        }
+
         static void PrefetchTextures(Dictionary<string, object> mats, string stockAssetDir)
         {
             Want.Clear();
+            CollectWant(mats, stockAssetDir);
+            ImportWanted();
+        }
+
+        static void CollectWant(Dictionary<string, object> mats, string stockAssetDir)
+        {
             foreach (var mv in mats.Values)
             {
                 if (!(mv is Dictionary<string, object> cm)) continue;
@@ -251,7 +338,7 @@ namespace StockPasteUsd
                     bool normal = kv.Key == "normal";
                     bool color = kv.Key == "base_color" || kv.Key == "emission_color" || kv.Key == "specular_color" ||
                                  kv.Key == "subsurface_color" || kv.Key == "sheen_color" || kv.Key == "coat_color";
-                    bool srgb = color ? t.cs != "raw" : DataSrgb(t);
+                    bool srgb = color ? ColorSrgb(t) : DataSrgb(t);
                     var files = new List<string>();
                     if (t.file.Contains("<UDIM>"))
                     {
@@ -270,6 +357,10 @@ namespace StockPasteUsd
                         if (ap != null && !Want.ContainsKey(ap)) Want[ap] = (srgb, normal);
                 }
             }
+        }
+
+        static void ImportWanted()
+        {
             if (Want.Count == 0) return;
             AssetDatabase.StartAssetEditing();
             try
@@ -414,10 +505,104 @@ namespace StockPasteUsd
 
         static Texture2D PackBaseAlpha(string outPath, string basePath, Color baseGamma, string opaPath, Tex opaT, float opaVal)
         {
+            // 先にまとめて作ってあれば（PrepackBaseAlpha）、それを使う。同じ入力で作ったものだけ
+            bool pre = Prepacked.TryGetValue(outPath, out var sig);
+            Prepacked.Remove(outPath);
+            if (pre && basePath != null && sig == PackSig(basePath, opaPath, opaT, opaVal))
+            {
+                var done = AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+                if (done != null) return done;
+            }
+            var outPx = ComposeBaseAlpha(basePath, baseGamma, opaPath, opaT, opaVal, out int w, out int h);
+            if (outPx == null) return null;
+            var t = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+            t.SetPixels32(outPx); t.Apply();
+            File.WriteAllBytes(outPath, t.EncodeToPNG());
+            UnityEngine.Object.DestroyImmediate(t);
+            Want[outPath] = (true, false);
+            AssetDatabase.ImportAsset(outPath, ImportAssetOptions.ForceSynchronousImport);
+            FixBaseAlphaImporter(outPath);
+            return AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+        }
+
+        static void FixBaseAlphaImporter(string outPath)
+        {
+            if (AssetImporter.GetAtPath(outPath) is TextureImporter ti &&
+                (ti.alphaSource != TextureImporterAlphaSource.FromInput || !ti.sRGBTexture || ti.textureType != TextureImporterType.Default))
+            {
+                ti.textureType = TextureImporterType.Default; ti.sRGBTexture = true;
+                ti.alphaSource = TextureImporterAlphaSource.FromInput; ti.wrapMode = TextureWrapMode.Repeat;
+                ti.SaveAndReimport();
+            }
+        }
+
+        // ---------------- ベースカラー + オパシティの画像を先にまとめて作る ----------------
+        // 1 枚ずつ作ると PNG の書き出し（2K で 0.3 秒）が順番に並ぶ。先に全部の画素を用意し、PNG の書き出しを並列にして、
+        // 読み込みもまとめる（実リグ 4 枚で 2026-12-19 実測）。中身は 1 枚ずつ作るときと同じ（EncodeArrayToPNG と EncodeToPNG は同じバイト列）
+        static readonly Dictionary<string, string> Prepacked = new Dictionary<string, string>();   // 作った画像 → 入力の印
+        static readonly HashSet<string> PrepackedNew = new HashSet<string>();                    // このとき新しく作ったファイル
+
+        static string PackSig(string basePath, string opaPath, Tex opaT, float opaVal) =>
+            basePath + "|" + opaPath + "|" + (opaT?.ch ?? "") + "|" + (opaT != null && opaT.invert) + "|" +
+            opaVal.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+
+        static void PrepackBaseAlpha(Dictionary<string, object> mats, string dir, string outDir)
+        {
+            Prepacked.Clear(); PrepackedNew.Clear();
+            var jobs = new List<(string path, string sig, Color32[] px, int w, int h)>();
+            foreach (var mv in mats.Values)
+            {
+                if (!(mv is Dictionary<string, object> cm)) continue;
+                var opa = D(cm, "opacity"); var opT = opa != null ? TexOf(opa) : null;
+                var bc = D(cm, "base_color"); var bcT = bc != null ? TexOf(bc) : null;
+                if (opT == null || bcT == null || opT.file.Contains("<UDIM>") || bcT.file.Contains("<UDIM>")) continue;
+                float ov = opa.TryGetValue("value", out var o) ? Num(o, 1) : 1;
+                var basePath = Resolve(dir, bcT.file, null); var opaPath = Resolve(dir, opT.file, null);
+                if (basePath == null || opaPath == null) continue;
+                var path = outDir + "/" + FileName(cm, null) + "_BaseAlpha.png";
+                if (jobs.Any(j => j.path == path)) continue;
+                var px = ComposeBaseAlpha(basePath, Color.white, opaPath, opT, ov, out int w, out int h);
+                if (px != null) jobs.Add((path, PackSig(basePath, opaPath, opT, ov), px, w, h));
+            }
+            if (jobs.Count < 2) return;               // 1 枚なら並列にしても変わらない（いつもの作り方）
+            var enc = jobs.Select(j => System.Threading.Tasks.Task.Run(() =>
+            {
+                var raw = new byte[j.px.Length * 4];
+                for (int i = 0, k = 0; i < j.px.Length; i++) { var c = j.px[i]; raw[k++] = c.r; raw[k++] = c.g; raw[k++] = c.b; raw[k++] = c.a; }
+                return ImageConversion.EncodeArrayToPNG(raw, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, (uint)j.w, (uint)j.h);
+            })).ToArray();
+            System.Threading.Tasks.Task.WaitAll(enc);
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                for (int i = 0; i < jobs.Count; i++)
+                {
+                    if (!File.Exists(jobs[i].path)) PrepackedNew.Add(jobs[i].path);
+                    File.WriteAllBytes(jobs[i].path, enc[i].Result);
+                    Want[jobs[i].path] = (true, false);
+                    AssetDatabase.ImportAsset(jobs[i].path);
+                    Prepacked[jobs[i].path] = jobs[i].sig;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            foreach (var j in jobs) FixBaseAlphaImporter(j.path);
+        }
+
+        /// <summary>先に作ったのに使われなかった画像（このとき新しく作ったものだけ）を消す</summary>
+        static void DropUnusedPrepacked()
+        {
+            foreach (var p in Prepacked.Keys.Where(PrepackedNew.Contains).ToList()) AssetDatabase.DeleteAsset(p);
+            Prepacked.Clear(); PrepackedNew.Clear();
+        }
+
+        /// <summary>ベースカラー（無ければ baseGamma の色）の RGB と、オパシティの 1 チャンネルを A にした画素</summary>
+        static Color32[] ComposeBaseAlpha(string basePath, Color baseGamma, string opaPath, Tex opaT, float opaVal, out int w, out int h)
+        {
+            w = h = 0;
             var op = ReadPixelsRaw(opaPath, false, out int ow, out int oh);
             if (op == null) return null;
             var bp = ReadPixelsRaw(basePath, true, out int bw, out int bh);
-            int w = bp != null ? bw : ow, h = bp != null ? bh : oh;
+            w = bp != null ? bw : ow; h = bp != null ? bh : oh;
             var outPx = new Color32[w * h];
             var bc = (Color32)baseGamma;
             int ch = opaT?.ch == "g" ? 1 : opaT?.ch == "b" ? 2 : opaT?.ch == "a" ? 3 : 0;
@@ -437,20 +622,7 @@ namespace StockPasteUsd
                     outPx[y * w + x] = c;
                 }
             }
-            var t = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
-            t.SetPixels32(outPx); t.Apply();
-            File.WriteAllBytes(outPath, t.EncodeToPNG());
-            UnityEngine.Object.DestroyImmediate(t);
-            Want[outPath] = (true, false);
-            AssetDatabase.ImportAsset(outPath, ImportAssetOptions.ForceSynchronousImport);
-            if (AssetImporter.GetAtPath(outPath) is TextureImporter ti &&
-                (ti.alphaSource != TextureImporterAlphaSource.FromInput || !ti.sRGBTexture || ti.textureType != TextureImporterType.Default))
-            {
-                ti.textureType = TextureImporterType.Default; ti.sRGBTexture = true;
-                ti.alphaSource = TextureImporterAlphaSource.FromInput; ti.wrapMode = TextureWrapMode.Repeat;
-                ti.SaveAndReimport();
-            }
-            return AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+            return outPx;
         }
 
         /// <summary>オパシティのテクスチャがあれば、ベースカラー + アルファの画像を作って返す（無ければ null）</summary>
@@ -728,6 +900,25 @@ namespace StockPasteUsd
 
         static void SetF(Material m, string p, float v) { if (m.HasProperty(p)) m.SetFloat(p, v); }
         static void SetC(Material m, string p, Color v) { if (m.HasProperty(p)) m.SetColor(p, v); }
+
+        /// <summary>HDRP の発光: 共通マテリアルの画像の値 1 = 683 nit（ライトの換算 lights.py K_LM と同じ尺度）</summary>
+        const float HdrpNitsPerUnit = 683f;
+
+        /// <summary>発光の色を入れる（gamma = sRGB の色）。[HDR] の色プロパティ（URP / ビルトインの _EmissionColor、HDRP の _EmissiveColor）は
+        /// SetColor の値がそのままシェーダーに渡る（sRGB → リニアの変換が無い）ので、リニアの値を入れる。
+        /// 実測（2026-12-17 Unity 6000.6 URP）: sRGB のまま入れると発光 0.5 が画素値 0.735 になっていた</summary>
+        static void SetEmissive(Material m, string p, Color gamma)
+        {
+            if (!m.HasProperty(p)) return;
+            bool hdr = false;
+            try
+            {
+                int i = m.shader.FindPropertyIndex(p);
+                hdr = i >= 0 && (m.shader.GetPropertyFlags(i) & UnityEngine.Rendering.ShaderPropertyFlags.HDR) != 0;
+            }
+            catch { }
+            m.SetColor(p, hdr ? gamma.linear : gamma);
+        }
         static void SetT(Material m, string p, Texture v) { if (m.HasProperty(p)) m.SetTexture(p, v); }
 
         // トゥーン用の既定値（リファレンスのキャラクター設定: 両面・1影・リム・アウトライン）
@@ -753,7 +944,7 @@ namespace StockPasteUsd
             var ew = D(cm, "emission_weight");
             float w = ew != null && ew.TryGetValue("value", out var wo) ? Num(wo, 0) : ecT != null ? 1 : 0;
             if (w <= 0) return false;
-            if (ecT != null) tex = LoadTex(Resolve(dir, ecT.file, tile), ecT.cs != "raw", false);
+            if (ecT != null) tex = LoadColor(Resolve(dir, ecT.file, tile), ecT);
             var c = tex != null ? Color.white : ec != null && ec.TryGetValue("value", out var v) ? Col(v, Color.white) : Color.white;
             c *= w; c.a = 1;
             if (tex == null && c.maxColorComponent <= 0) return false;
@@ -819,7 +1010,7 @@ namespace StockPasteUsd
             bool semi = alpha < 0.999f;
             if (main != null && !builtinToon && template == null && !semi) { LilSetup(m, "Cutout", true); LilPreset(m); }
             else if (main != null && template != null && m.renderQueue < 2450 && !semi) LilSetup(m, "Cutout", m.shader.name.Contains("Outline"));
-            if (main == null) main = bcT != null ? LoadTex(Resolve(dir, bcT.file, tile), bcT.cs != "raw", false) : null;
+            if (main == null) main = bcT != null ? LoadColor(Resolve(dir, bcT.file, tile), bcT) : null;
             foreach (var p in new[] { "_MainTex", "_BaseMap", "_BaseColorMap" }) SetT(m, p, main);
 
             var nr = D(cm, "normal"); var nrT = nr != null ? TexOf(nr) : null;
@@ -835,7 +1026,7 @@ namespace StockPasteUsd
             if (Emission(cm, dir, tile, out var eg, out var etex))
             {
                 SetF(m, "_UseEmission", 1);
-                SetC(m, "_EmissionColor", eg);
+                SetEmissive(m, "_EmissionColor", eg);
                 SetT(m, "_EmissionMap", etex);
             }
             else if (!keepPartTex) { SetF(m, "_UseEmission", 0); SetC(m, "_EmissionColor", Color.black); SetT(m, "_EmissionMap", null); }   // 同じ部位のマテリアルなら、その発光のまま
@@ -1110,7 +1301,7 @@ namespace StockPasteUsd
             // オパシティのテクスチャ: ベースカラーのアルファに詰めて、アルファクリップで抜く
             var baseAlpha = BaseWithOpacity(cm, stockAssetDir, outDir, tile, bcT, bcT != null ? Color.white : colGamma);
             bool cutout = baseAlpha != null;
-            Texture main = cutout ? baseAlpha : bcT != null ? LoadTex(Resolve(stockAssetDir, bcT.file, tile), bcT.cs != "raw", false) : null;
+            Texture main = cutout ? baseAlpha : bcT != null ? LoadColor(Resolve(stockAssetDir, bcT.file, tile), bcT) : null;
             if (mapProp != null && (main != null || !keep)) SetT(m, mapProp, main);
             if (fam == Fam.Urp) SetT(m, "_MainTex", main);   // URP の隠しプロパティ（ライトマップ焼きなどで使う）
             if (cutout && colorProp != null && m.HasProperty(colorProp))
@@ -1156,6 +1347,18 @@ namespace StockPasteUsd
                 if (fam == Fam.Std || fam == Fam.Urp) SetF(m, "_GlossMapScale", 1);
             }
 
+            // スペキュラなし（specular_weight = 0、金属でない）: URP / ビルトインはハイライトと環境の映り込みを切る
+            // （Lit はメタリックの流儀でスペキュラの強さを持たないため。HDRP は対応する切り替えが無いのでそのまま）
+            var sw = D(cm, "specular_weight");
+            bool noSpec = sw != null && TexOf(sw) == null && sw.TryGetValue("value", out var swv) && Num(swv, 1) <= 0.001f && metal <= 0.001f && meT == null;
+            if (fam == Fam.Urp || fam == Fam.Std)
+            {
+                SetF(m, "_SpecularHighlights", noSpec ? 0 : 1);
+                SetF(m, fam == Fam.Urp ? "_EnvironmentReflections" : "_GlossyReflections", noSpec ? 0 : 1);
+                Kw(m, "_SPECULARHIGHLIGHTS_OFF", noSpec);
+                Kw(m, fam == Fam.Urp ? "_ENVIRONMENTREFLECTIONS_OFF" : "_GLOSSYREFLECTIONS_OFF", noSpec);
+            }
+
             var nr = D(cm, "normal"); var nrT = nr != null ? TexOf(nr) : null;
             string nProp = fam == Fam.Hdrp ? "_NormalMap" : m.HasProperty("_BumpMap") ? "_BumpMap" : m.HasProperty("_NormalMap") ? "_NormalMap" : null;
             if (nrT != null && nProp != null)
@@ -1167,10 +1370,20 @@ namespace StockPasteUsd
 
             string ep = fam == Fam.Hdrp ? "_EmissiveColor" : "_EmissionColor";
             string emProp = fam == Fam.Hdrp ? "_EmissiveColorMap" : "_EmissionMap";
-            if (Emission(cm, stockAssetDir, tile, out var e, out var etex))   // 色プロパティは sRGB で持つ
+            if (Emission(cm, stockAssetDir, tile, out var e, out var etex))   // e は sRGB。[HDR] のプロパティにはリニアで入れる（SetEmissive）
             {
-                SetC(m, ep, e);
-                if (fam == Fam.Hdrp) { SetC(m, "_EmissiveColorLDR", e); SetF(m, "_UseEmissiveIntensity", 0); SetF(m, "_EmissiveIntensity", 1); }
+                if (fam == Fam.Hdrp)
+                {
+                    // HDRP は物理単位。ライト（LightBuilder: 平行光源 = q × 683 lux）と同じ尺度にするため、画像の値 1 = 683 nit で入れる
+                    // （Unreal と同じ。Unreal は実測で確認、_test\matrix\units_emission_sss.md）。HDRP の材質 UI と同じ形:
+                    // _EmissiveColor = _EmissiveColorLDR（リニア）× _EmissiveIntensity（単位 Nits = 0）。HDRP 実機で確認（画素 1 = 683 nit の露出で 1.000 / 0.500、_test\matrix\lights_unity_hdrp.md）
+                    var lin = e.linear; float k = Mathf.Max(lin.maxColorComponent, 1e-6f);
+                    var ldr = new Color(lin.r / k, lin.g / k, lin.b / k, 1);
+                    SetC(m, "_EmissiveColorLDR", ldr.gamma);
+                    SetF(m, "_UseEmissiveIntensity", 1); SetF(m, "_EmissiveIntensityUnit", 0); SetF(m, "_EmissiveIntensity", k * HdrpNitsPerUnit);
+                    m.SetColor(ep, new Color(ldr.r * k * HdrpNitsPerUnit, ldr.g * k * HdrpNitsPerUnit, ldr.b * k * HdrpNitsPerUnit, 1));
+                }
+                else SetEmissive(m, ep, e);
                 SetT(m, emProp, etex);
                 SetF(m, "_EmissionEnabled", 1);
                 m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
@@ -1201,7 +1414,197 @@ namespace StockPasteUsd
             else if (alpha < 0.999f) SetTransparent(m, pipe, pipe == Pipe.Builtin);
             // （不透明のストックは、テンプレートの描画モードのまま）
             SyncKeywords(m);
-            return SaveMat(m, outDir + "/" + m.name + ".mat");
+            var saved = SaveMat(m, outDir + "/" + m.name + ".mat");
+            // HDRP の SSS: Diffusion Profile の参照はマテリアルのサブアセットとして付くので、保存したあとに付ける
+            if (fam == Fam.Hdrp && !transmission && HdrpSubsurface(saved, cm, outDir)) { SyncKeywords(saved); EditorUtility.SetDirty(saved); }
+            return saved;
+        }
+
+        static Type FindTypeAny(string full)
+        {
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var t = asm.GetType(full, false);
+                if (t != null) return t;
+            }
+            return null;
+        }
+
+        /// <summary>Burley の形のあてはめ s(A)（拡散面の透過、Christensen &amp; Burley 2015 の式 (6)）。d = 平均自由行程 / s。
+        /// 出典: Blender Cycles intern/cycles/kernel/closure/bssrdf.h の bssrdf_burley_fitting（論文 http://graphics.pixar.com/library/ApproxBSSRDF/paper.pdf を引用）
+        /// https://projects.blender.org/blender/blender/src/branch/main/intern/cycles/kernel/closure/bssrdf.h
+        /// （Cycles はさらに「見た目の互換」のため 0.25/π を掛けるが、これは Cycles 独自なので使わない）</summary>
+        static float BurleyS(float a) { a = Mathf.Clamp01(a); return 1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f); }
+
+        /// <summary>HDRP の透過の厚みの範囲（mm）。マテリアルの _Thickness（0〜1）がこの範囲に写る。
+        /// G バッファーの厚みは 8 ビットなので、範囲を広くすると細かさが落ちる（範囲 1000 mm・値 5 mm で明るさが約 5% ずれた。
+        /// 実測 _test\matrix\sss_match.md）。50 mm = 0.2 mm 刻み。HDRP のインスペクターの厚みのスライダーも 0〜50 mm</summary>
+        const float HdrpThickMaxMm = 50f;
+        /// <summary>透過の厚み（mm）= メッシュの最も薄い向きの大きさ（mm）× この値。
+        /// 実測（_test\matrix\sss_match.md）: 半径 5 cm の球・横からの平行光源で、Arnold（randomwalk、既定）の影側の明るさに
+        /// 最も近いのが厚み 5 mm（= 直径 100 mm × 0.05）。MFP を ×0.25〜×2 にしても 5 mm が最良かそれに近く（誤差 0.016〜0.085、
+        /// 透過なしは 0.084〜0.160）、HDRP は大きさ・MFP・厚みを一緒に 2 倍にしても同じ結果（差 0.01 以下）なので、大きさに比例させる</summary>
+        const float HdrpThickPerSize = 0.05f;
+        /// <summary>今回の貼り付けで SSS（透過あり）にしたマテリアル。貼ったあと HdrpThickness が厚みを決める</summary>
+        static readonly HashSet<Material> HdrpSss = new HashSet<Material>();
+
+        /// <summary>HDRP の SSS マテリアルの透過の厚みを、それを使うメッシュの大きさから決める（使うメッシュが複数なら最も厚いもの =
+        /// 透過が弱い側。大きな物の裏が光りすぎないように）。点・スポットライトでは HDRP が影から測った厚みとの大きい方を使う
+        /// （HDRP 同梱ドキュメント diffusion-profile-reference.md「taking the largest value between the baked thickness and the shadow thickness」）</summary>
+        static void HdrpThickness(GameObject root)
+        {
+            if (HdrpSss.Count == 0) return;
+            var size = new Dictionary<Material, float>();
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                var mesh = r is SkinnedMeshRenderer smr ? smr.sharedMesh : r.GetComponent<MeshFilter>()?.sharedMesh;
+                if (mesh == null) continue;
+                var s = Vector3.Scale(mesh.bounds.size, r.transform.lossyScale);
+                float thin = Mathf.Min(Mathf.Abs(s.x), Mathf.Min(Mathf.Abs(s.y), Mathf.Abs(s.z))) * 1000f;   // m → mm
+                foreach (var m in r.sharedMaterials)
+                    if (m != null && HdrpSss.Contains(m)) size[m] = size.TryGetValue(m, out var v) ? Mathf.Max(v, thin) : thin;
+            }
+            foreach (var kv in size)
+            {
+                kv.Key.SetFloat("_Thickness", Mathf.Clamp01(kv.Value * HdrpThickPerSize / HdrpThickMaxMm));
+                EditorUtility.SetDirty(kv.Key);
+            }
+            HdrpSss.Clear();
+        }
+
+        /// <summary>HDRP の SSS: Diffusion Profile（マテリアルごと）を作って Subsurface Scattering にする。
+        /// HDRP の Scattering Distance（色 × Multiplier）は Burley の d（World Scale 1 = 1 単位 1 m のとき mm）
+        /// 出典: HDRP 17 DiffusionProfileSettings（shapeParam = 1 / scatteringDistance、R = s(e^{-rs} + e^{-rs/3}) / 8πr）と
+        /// 同梱ドキュメント diffusion-profile-reference.md「when the world scale is 1, this value is in millimeters」。
+        /// 共通言語: MFP（cm）= subsurface_radius × subsurface_radius_scale → d（mm）= MFP × 10 / s(subsurface_color)。
+        /// HDRP が使うには、プロファイルを Volume の Diffusion Profile List に入れる必要がある（同ドキュメント）→ 既定の Volume Profile に足す</summary>
+        static bool HdrpSubsurface(Material m, Dictionary<string, object> cm, string outDir)
+        {
+            var ex = D(cm, "_v2_only") ?? cm;
+            var sw = D(ex, "subsurface_weight");
+            float w = sw != null && sw.TryGetValue("value", out var wo) ? Mathf.Clamp01(Num(wo, 0)) : 0;
+            if (w <= 0.001f || !m.HasProperty("_MaterialID")) return false;
+            try
+            {
+                var sc = D(ex, "subsurface_color");
+                Color A = sc != null && sc.TryGetValue("value", out var av) ? Col(av, Color.white) : Color.white;
+                var rr = D(ex, "subsurface_radius");
+                float r = rr != null && rr.TryGetValue("value", out var rv) ? Num(rv, 1) : 1;     // cm（matlang.units.LENGTH_PARAMS）
+                var rs = D(ex, "subsurface_radius_scale");
+                Color s3 = Color.white;
+                if (rs != null && rs.TryGetValue("value", out var sv))
+                    s3 = sv is IList<object> ? Col(sv, Color.white) : new Color(Num(sv, 1), Num(sv, 1), Num(sv, 1));
+                var d = new Color(r * s3.r * 10f / BurleyS(A.r), r * s3.g * 10f / BurleyS(A.g), r * s3.b * 10f / BurleyS(A.b), 1);
+
+                var tProf = FindTypeAny("UnityEngine.Rendering.HighDefinition.DiffusionProfileSettings");
+                var tHdm = FindTypeAny("UnityEngine.Rendering.HighDefinition.HDMaterial");
+                if (tProf == null || tHdm == null) return false;
+                var ior = D(cm, "specular_ior");
+                float iv = Mathf.Clamp(ior != null && ior.TryGetValue("value", out var io) ? Num(io, 1.4f) : 1.4f, 1f, 2f);
+                // 同じ値のプロファイルがリストにあれば使い回す（リストは最大 15 個。ストックごとに作ると、同じマテリアルを
+                // 何度か貼るだけで埋まる）
+                var prof = SameDiffusionProfile(tProf, d, iv);
+                if (prof == null)
+                {
+                    var path = outDir + "/" + m.name + "_Diffusion.asset";
+                    prof = AssetDatabase.LoadAssetAtPath(path, tProf) as ScriptableObject;
+                    if (prof == null) { prof = ScriptableObject.CreateInstance(tProf); AssetDatabase.CreateAsset(prof, path); }
+                    tProf.GetProperty("scatteringDistance").SetValue(prof, d);
+                    tProf.GetProperty("worldScale").SetValue(prof, 1f);                    // Unity の 1 単位 = 1 m
+                    tProf.GetProperty("indexOfRefraction").SetValue(prof, iv);
+                    // 透過（影側へ抜ける光）: Thick Object・厚みの範囲 0〜HdrpThickMaxMm（厚みはマテリアルの _Thickness、HdrpThickness で決める）
+                    var so = new SerializedObject(prof);
+                    so.FindProperty("profile.transmissionMode").intValue = 0;           // TransmissionMode.Regular（Thick Object）
+                    so.FindProperty("profile.thicknessRemap").vector2Value = new Vector2(0f, HdrpThickMaxMm);
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                    // SerializedObject で変えた値は、UpdateCache を呼ぶまで描画（GPU 側の表）に入らない（実測: 呼ばないと厚みが既定のまま描かれた）
+                    tProf.GetMethod("UpdateCache", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)?.Invoke(prof, null);
+                    FindTypeAny("UnityEditor.Rendering.HighDefinition.DiffusionProfileHashTable")?
+                        .GetMethod("UpdateDiffusionProfileHashNow", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)?
+                        .Invoke(null, new object[] { prof });
+                    EditorUtility.SetDirty(prof);
+                    AssetDatabase.SaveAssets();
+                }
+                bool listed = RegisterDiffusionProfile(prof, tProf);
+
+                m.SetFloat("_MaterialID", 0);                    // MaterialId.LitSSS
+                SetF(m, "_SubsurfaceMask", w);                   // SSS の割合
+                SetF(m, "_TransmissionEnable", 1);
+                SetF(m, "_TransmissionMask", w);
+                SetF(m, "_Thickness", 1f);                       // 仮（範囲の最大 = 透過が最も弱い）。貼ったあと HdrpThickness がメッシュの大きさで決める
+                HdrpSss.Add(m);
+                tHdm.GetMethod("SetDiffusionProfile", new[] { typeof(Material), tProf })?.Invoke(null, new object[] { m, prof });
+                if (!listed)
+                    Debug.LogWarning("[StockPasteUSD] HDRP の Diffusion Profile List に入れられません（最大 15 個）。SSS は効きません: " + m.name);
+                return true;
+            }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] HDRP の SSS（Diffusion Profile）を作れません: " + (e.InnerException ?? e).Message); return false; }
+        }
+
+        /// <summary>HDRP の既定の Volume Profile の Diffusion Profile List の値（VolumeParameter）。create なら無いとき作る</summary>
+        static object DiffusionProfileParam(bool create, out ScriptableObject vp)
+        {
+            vp = null;
+            var tSet = FindTypeAny("UnityEngine.Rendering.HighDefinition.HDRPDefaultVolumeProfileSettings");
+            var tList = FindTypeAny("UnityEngine.Rendering.HighDefinition.DiffusionProfileList");
+            if (tSet == null || tList == null) return null;
+            var get = typeof(GraphicsSettings).GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public)
+                .FirstOrDefault(mi => mi.Name == "GetRenderPipelineSettings" && mi.IsGenericMethodDefinition && mi.GetParameters().Length == 0);
+            var settings = get?.MakeGenericMethod(tSet).Invoke(null, null);
+            vp = settings == null ? null : tSet.GetProperty("volumeProfile")?.GetValue(settings) as ScriptableObject;
+            if (vp == null) return null;
+            var comps = vp.GetType().GetField("components")?.GetValue(vp) as System.Collections.IList;
+            object list = null;
+            if (comps != null) foreach (var c in comps) if (c != null && tList.IsInstanceOfType(c)) list = c;
+            if (list == null && create)
+                list = vp.GetType().GetMethod("Add", new[] { typeof(Type), typeof(bool) })?.Invoke(vp, new object[] { tList, true });
+            return list == null ? null : tList.GetField("diffusionProfiles").GetValue(list);
+        }
+
+        /// <summary>リストに入っている、同じ値（散乱距離・IOR・1 単位 = 1 m）のプロファイル。無ければ null</summary>
+        static ScriptableObject SameDiffusionProfile(Type tProf, Color d, float ior)
+        {
+            try
+            {
+                var prm = DiffusionProfileParam(false, out _);
+                var cur = prm?.GetType().GetProperty("value")?.GetValue(prm) as Array;
+                if (cur == null) return null;
+                foreach (var x in cur)
+                {
+                    var p = x as ScriptableObject;
+                    if (p == null || !tProf.IsInstanceOfType(p)) continue;
+                    var c = (Color)tProf.GetProperty("scatteringDistance").GetValue(p);
+                    float ws = (float)tProf.GetProperty("worldScale").GetValue(p), pi = (float)tProf.GetProperty("indexOfRefraction").GetValue(p);
+                    bool near(float a, float b) => Mathf.Abs(a - b) <= 1e-4f * Mathf.Max(1f, Mathf.Abs(b));
+                    if (!(near(c.r, d.r) && near(c.g, d.g) && near(c.b, d.b) && near(ws, 1f) && near(pi, ior))) continue;
+                    // 透過の設定も同じもの（v4.0.0 の透過なしのプロファイルや、ユーザーのプロファイルは使わない・変えない）
+                    var so = new SerializedObject(p);
+                    var tm = so.FindProperty("profile.transmissionMode"); var tr = so.FindProperty("profile.thicknessRemap");
+                    if (tm != null && tr != null && tm.intValue == 0 && near(tr.vector2Value.x, 0f) && near(tr.vector2Value.y, HdrpThickMaxMm)) return p;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        /// <summary>HDRP の既定の Volume Profile（Project Settings > Graphics > HDRP）の Diffusion Profile List に足す。入っていれば何もしない</summary>
+        static bool RegisterDiffusionProfile(ScriptableObject prof, Type tProf)
+        {
+            var prm = DiffusionProfileParam(true, out var vp);
+            if (prm == null) return false;
+            var valP = prm.GetType().GetProperty("value");
+            var cur = (valP.GetValue(prm) as Array) ?? Array.CreateInstance(tProf, 0);
+            foreach (var x in cur) if (ReferenceEquals(x, prof)) return true;
+            if (cur.Length >= 15) return false;
+            var nw = Array.CreateInstance(tProf, cur.Length + 1);
+            Array.Copy(cur, nw, cur.Length);
+            nw.SetValue(prof, cur.Length);
+            valP.SetValue(prm, nw);
+            prm.GetType().GetProperty("overrideState")?.SetValue(prm, true);
+            EditorUtility.SetDirty(vp);
+            AssetDatabase.SaveAssets();
+            Debug.Log("[StockPasteUSD] HDRP の Diffusion Profile List（既定の Volume Profile）に足しました: " + prof.name);
+            return true;
         }
 
         /// <summary>プロパティとシェーダーキーワードを合わせる（シェーダーの種類ごとに、そのパイプライン自身の関数か同じ規則で）</summary>
@@ -1362,15 +1765,92 @@ namespace StockPasteUsd
             return null;
         }
 
+        /// <summary>SSS（共通言語 v2 の subsurface_*。v1 の写しでは "_v2_only" に入っている）の近似。
+        /// URP / ビルトインの Lit には SSS が無いので、OpenPBR の定義どおり（HDRP はこれに加えて HdrpSubsurface）
+        /// 「拡散の色 = base_color と subsurface_color を subsurface_weight で混ぜたもの」にする（透ける広がりは出ない）。
+        /// 出典: OpenPBR Surface 1.1「Subsurface」— subsurface_weight で拡散を SSS に置き換え、その色（アルベド）は subsurface_color
+        /// https://academysoftwarefoundation.github.io/OpenPBR/</summary>
+        static void ApproximateSubsurface(Dictionary<string, object> mats)
+        {
+            var names = new List<string>();
+            foreach (var kv in mats)
+            {
+                if (!(kv.Value is Dictionary<string, object> cm)) continue;
+                var ex = D(cm, "_v2_only") ?? cm;
+                var sw = D(ex, "subsurface_weight");
+                float w = sw != null && sw.TryGetValue("value", out var wo) ? Mathf.Clamp01(Num(wo, 0)) : 0;
+                if (w <= 0.001f) continue;
+                names.Add(cm.TryGetValue("name", out var nm) ? nm as string ?? kv.Key : kv.Key);
+                var sc = D(ex, "subsurface_color");
+                var bc = D(cm, "base_color");
+                if (sc == null || bc == null || TexOf(bc) != null) continue;   // ベースが画像なら、その画像のまま
+                Color s = sc.TryGetValue("value", out var sv) ? Col(sv, Color.white) : Color.white;
+                Color b = bc.TryGetValue("value", out var bv) ? Col(bv, Color.white) : Color.white;
+                var mix = Color.Lerp(b, s, w);   // 共通言語の色はリニア。リニアのまま混ぜる
+                bc["value"] = new List<object> { (double)mix.r, (double)mix.g, (double)mix.b };
+            }
+            // HDRP は Diffusion Profile で本当の SSS にする（HdrpSubsurface）。色を寄せるのはどちらも同じ（OpenPBR: SSS のアルベド = subsurface_color）
+            if (names.Count > 0 && Pipeline() != Pipe.Hdrp)
+                Debug.LogWarning("[StockPasteUSD] SSS（サブサーフェス）は Unity の Lit では近似です（拡散の色を SSS の色に寄せるだけ。透けて広がる見た目は出ません）: "
+                                 + string.Join(", ", names.Distinct().ToArray()));
+        }
+
+        internal const string OriginTag = "spu_origin:";
+
+        /// <summary>貼ったときの共通マテリアル（origin）と、貼った直後の Unity の値（built）を .mat の meta（userData）に覚える。
+        /// 書き出し（Exporter.WriteMaterial）が MatLang.Carry で、Unity が表現できない値と元のソフトの母語層を戻すのに使う。
+        /// ストックから作った .mat（outDir の中）だけに書く（元のプロジェクトのマテリアルそのものを使ったときは触らない）</summary>
+        internal static void RememberOrigin(Material m, Dictionary<string, object> origin, string outDir) => RememberOriginTile(m, origin, outDir, null);
+
+        /// <summary>RememberOrigin の UDIM のタイルごとの .mat 用（tile = タイル番号。記録の画像の名前を書き出しと同じ &lt;UDIM&gt; の形にする）</summary>
+        internal static void RememberOriginTile(Material m, Dictionary<string, object> origin, string outDir, string tile)
+        {
+            try
+            {
+                var p = AssetDatabase.GetAssetPath(m).Replace('\\', '/');
+                if (string.IsNullOrEmpty(p) || !p.StartsWith(outDir.Replace('\\', '/') + "/", StringComparison.OrdinalIgnoreCase)) return;
+                var imp = AssetImporter.GetAtPath(p);
+                if (imp == null) return;
+                // dir = 貼ったストック（プロジェクト内のコピー）。origin の画像の相対パスはここから探す（書き出しで新しいストックに入れ直す）
+                // プロジェクトの中ならプロジェクトからの相対（Assets/...）で覚える（プロジェクトを移しても見つかる。自動点検 1248 No.2）
+                var full = System.IO.Path.GetFullPath(outDir + "/..").Replace('\\', '/');
+                var projRoot = System.IO.Path.GetFullPath(Application.dataPath + "/..").Replace('\\', '/').TrimEnd('/') + "/";
+                var dir = full.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase) ? full.Substring(projRoot.Length) : full;
+                var rec = new Dictionary<string, object> { { MatLang.OriginKey, origin }, { "built", Exporter.DescribeForRecord(m, tile) },
+                                                            { "dir", dir } };
+                var u = OriginTag + MatLang.Json(rec);
+                if (imp.userData == u) return;
+                imp.userData = u;
+                AssetDatabase.WriteImportSettingsIfDirty(p);
+            }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] 貼ったマテリアルの記録を残せません（書き出しで元の値を戻せません）: " + m.name + ": " + e.Message); }
+        }
+
         /// <summary>ペーストしたオブジェクトのマテリアルを作り直す。stockDir はストック（プロジェクト内コピー）のフォルダ</summary>
         public static void Apply(GameObject root, string stockAssetDir)
         {
             var jsonPath = Path.Combine(stockAssetDir, "materials.json");
             if (!File.Exists(jsonPath)) return;
+            // 段階ごとの時間（ログの「時間（マテリアル）」。速さを測る tests/dcc/run_speed.py が読む）
+            var swT = System.Diagnostics.Stopwatch.StartNew(); var lapT = new List<string>();
+            Action<string> LapT = n => { lapT.Add(n + " " + swT.Elapsed.TotalSeconds.ToString("0.00") + "s"); swT.Restart(); };
             Dictionary<string, object> mats, binds;
-            try { var root0 = ParseJson(File.ReadAllText(jsonPath)); mats = D(root0, "materials"); binds = D(root0, "bindings"); }
+            Dictionary<string, object> v2 = null;
+            try { var root0 = ParseJson(File.ReadAllText(jsonPath)); mats = D(root0, "materials"); binds = D(root0, "bindings"); v2 = D(root0, "materials_v2"); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] materials.json を読めません: " + e.Message); return; }
-            if (mats == null || mats.Count == 0) return;
+            // 共通言語 v2 があればそれを使う（組み立ては v1 の名前で読むので、MatLang.ToV1 の写しにする。v2 だけの値は "_v2_only"）。
+            // Unity の母語層が natives に残っていれば native に戻す（Unity → 他のソフト → Unity で元のマテリアルに戻る）。
+            // 貼ったときの共通マテリアル（origin）は、書き出しで Unity が表現できない値を戻すために .mat に覚えておく（RememberOrigin）
+            var origins = new Dictionary<string, Dictionary<string, object>>();
+            var src0 = v2 != null && v2.Count > 0 ? v2 : mats;
+            if (src0 == null || src0.Count == 0) return;
+            mats = new Dictionary<string, object>();
+            foreach (var kv in src0)
+            {
+                if (!(kv.Value is Dictionary<string, object> d)) continue;
+                origins[kv.Key] = MatLang.Upgrade(d);
+                mats[kv.Key] = MatLang.ToV1(MatLang.NativeFor(MatLang.Upgrade(d), "unity"));
+            }
             // 割り当て表が無いストック（古い Unity 版の書き出しなど）は、USD テキストの割り当てから作る
             // （USD の読み込みがマテリアルを付けない環境 = HDRP などでも、どのスロットに何が入るか分かるように）
             if (binds == null || binds.Count == 0) binds = BindingsFromUsda(stockAssetDir);
@@ -1378,6 +1858,7 @@ namespace StockPasteUsd
             FallbackToSource(mats, stockAssetDir);
             int miss = DropMissingTextures(mats, stockAssetDir);
             if (miss > 0) Debug.LogWarning("[StockPasteUSD] 見つからないテクスチャ " + miss + " 個は、無いものとして組みます");
+            ApproximateSubsurface(mats);
             // マテリアルの照合: ストックのキーそのもの → 全角も残したキー → 半角英数字のキー → 名前（どれも、候補が 1 つに決まるときだけ）
             // （半角英数字だけで引くと、日本語だけの名前「髪」「顔」がどれも空の同じキーになって取り違える）
             var byKey = new Dictionary<string, Dictionary<string, object>>();
@@ -1407,12 +1888,21 @@ namespace StockPasteUsd
                 return best.Count == 1 ? best[0] : null;
             }
             var usedFiles = new HashSet<string>(byKey.Values.Select(d => d["_file"] as string), StringComparer.OrdinalIgnoreCase);
+            LapT("準備");
             try { PrefetchTextures(mats, stockAssetDir); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] テクスチャの事前読み込みをスキップ: " + e.Message); }
+            LapT("テクスチャ");
+            var outDir0 = stockAssetDir.Replace('\\', '/') + "/Materials";
+            Directory.CreateDirectory(outDir0);
+            try { PrepackBaseAlpha(mats, stockAssetDir, outDir0); }
+            catch (Exception e) { Prepacked.Clear(); PrepackedNew.Clear(); Debug.LogWarning("[StockPasteUSD] オパシティの画像を先にまとめて作れません（1 枚ずつ作ります）: " + e.Message); }
+            LapT("オパシティの画像");
 
             var outDir = stockAssetDir.Replace('\\', '/') + "/Materials";
             Directory.CreateDirectory(outDir);
             var built = new Dictionary<string, Material>();
+            var slowBuilds = new List<string>();      // 組むのに 0.1 秒を超えたマテリアル（時間のログ用）
+            HdrpSss.Clear();
             bool character = root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Any(x => x.bones != null && x.bones.Length > 0);
             var kind = Decide(character);
             Material Get(Dictionary<string, object> cm, string key, string tile)
@@ -1429,9 +1919,13 @@ namespace StockPasteUsd
                     if (m == null)
                     {
                         // 1 個の失敗（ディスクの書き込みエラーなど）で全部を止めない。そのマテリアルだけ読み込んだままにする
+                        var swB = System.Diagnostics.Stopwatch.StartNew();
                         try { m = Build(cm, stockAssetDir, outDir, tile, kind); }
                         catch (Exception e) { Debug.LogWarning("[StockPasteUSD] マテリアル「" + key + (tile != null ? " " + tile : "") + "」を組めませんでした（読み込んだままにします）: " + e.Message); m = null; }
+                        if (swB.Elapsed.TotalSeconds > 0.1) slowBuilds.Add(key + " " + swB.Elapsed.TotalSeconds.ToString("0.00") + "s");
                     }
+                    // UDIM のタイルごとの .mat にも同じ origin を覚える（書き出すと元の <UDIM> の画像に戻る。Codex 通し点検 1219 No.4）
+                    if (m != null && origins.TryGetValue(key, out var org)) RememberOriginTile(m, org, outDir, tile);
                     built[k] = m;
                 }
                 return m;
@@ -1532,7 +2026,12 @@ namespace StockPasteUsd
                 }
                 r.sharedMaterials = newMats.ToArray();
             }
+            DropUnusedPrepacked();
+            LapT("組み立て・割り当て");
+            HdrpThickness(root);
             AssetDatabase.SaveAssets();
+            LapT("保存");
+            Debug.Log("[StockPasteUSD] 時間（マテリアル）: " + string.Join(" / ", lapT) + (slowBuilds.Count > 0 ? "（時間の掛かったもの: " + string.Join(", ", slowBuilds) + "）" : ""));
             if (unmatched.Count > 0)
                 Debug.LogWarning("[StockPasteUSD] ストックのマテリアルが分からないスロットがあります（既定の灰色 / 読み込んだままにしました）: " + string.Join(", ", unmatched));
             var how = kind == Kind.Tmpl ? "テンプレート: " + Template.name : kind == Kind.Lil ? "lilToon" : kind == Kind.Toon ? "内蔵トゥーン（lilToon を入れると lilToon で組みます）" : Pipeline() + " Lit" + (MaterialMode == Mode.Auto && !character ? "（背景・小物）" : "");

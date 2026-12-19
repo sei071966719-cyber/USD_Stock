@@ -126,13 +126,16 @@ namespace StockPasteUsd
             {
                 if (!File.Exists(usdPath) || !IsCrate(usdPath)) return usdPath;
                 var stockDir = Path.GetDirectoryName(Path.GetFullPath(usdPath));
-                var tmpDir = TempDirOf(stockDir);
-                var dst = Path.Combine(tmpDir, Path.GetFileName(usdPath));
-                if (File.Exists(dst) && File.GetLastWriteTimeUtc(dst) >= File.GetLastWriteTimeUtc(usdPath)) return dst;
                 var bytes = RewriteCrate(File.ReadAllBytes(usdPath), out int changed);
                 if (bytes == null || changed == 0) return usdPath;
+                // 毎回新しい名前のフォルダを作る（既にあるフォルダは使わない・消さない。
+                // 2026-12-19 自動レビュー No.2: 同じ名前の既存フォルダの中身まで消えることを再現）
+                var tmpDir = TempDirOf(stockDir);
+                if (Directory.Exists(tmpDir)) throw new IOException("一時フォルダの名前が重なりました: " + tmpDir);
                 Directory.CreateDirectory(tmpDir);
+                var dst = Path.Combine(tmpDir, Path.GetFileName(usdPath));
                 File.WriteAllBytes(dst, bytes);
+                _temps.Add(Path.GetFullPath(dst));
                 Debug.Log("[StockPasteUSD] 全角の名前（" + changed + " 個）を Unity の USD で読める名前にして読み込みます（貼ったあとの名前は元に戻します）");
                 return dst;
             }
@@ -143,16 +146,28 @@ namespace StockPasteUsd
             }
         }
 
-        internal static bool IsTemp(string path) => path != null && path.Replace('\\', '/').Contains("/.spu_ascii_");
+        // AsciiSource が作った（返した）一時コピーだけを覚える。パスの文字列だけで一時コピーと決めると、
+        // 保存先のどこかに「.spu_ascii_」を含むフォルダがあるとき、元のストックを消してしまう（外部レビュー 2026-12-17 No.2 で再現）
+        static readonly HashSet<string> _temps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static bool IsTemp(string path)
+        {
+            if (path == null) return false;
+            string full;
+            try { full = Path.GetFullPath(path); } catch { return false; }
+            return _temps.Contains(full) && Path.GetFileName(Path.GetDirectoryName(full) ?? "").StartsWith(".spu_ascii_", StringComparison.Ordinal);
+        }
 
         static string TempDirOf(string stockDir) =>
-            Path.Combine(Path.GetDirectoryName(stockDir), ".spu_ascii_" + Path.GetFileName(stockDir));
+            Path.Combine(Path.GetDirectoryName(stockDir), ".spu_ascii_" + Path.GetFileName(stockDir) + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
-        /// 一時コピーを消す
+        /// 一時コピーを消す（AsciiSource が作ったものだけ。そのすぐ上の .spu_ascii_ フォルダだけを消す）
         internal static void Cleanup(string asciiPath)
         {
             if (!IsTemp(asciiPath)) return;
-            try { var d = Path.GetDirectoryName(asciiPath); if (Directory.Exists(d)) Directory.Delete(d, true); } catch { }
+            var full = Path.GetFullPath(asciiPath);
+            _temps.Remove(full);
+            try { var d = Path.GetDirectoryName(full); if (Directory.Exists(d)) Directory.Delete(d, true); } catch { }
         }
 
         static bool IsCrate(string path)

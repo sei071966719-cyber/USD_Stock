@@ -1,4 +1,4 @@
-# Stock Paste USD: 画面の準備ができたら、受信の監視を始める
+# Stock Paste USD: 画面の準備ができたら起動する（メニュー・一覧の更新）
 try:
     import stock_paste_usd.host_houdini as _spu_host
     _spu_host.startup()

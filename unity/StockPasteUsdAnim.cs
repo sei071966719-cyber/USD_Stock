@@ -123,12 +123,18 @@ namespace StockPasteUsd
             // ---- USD 側: スケルトンとアニメーション、アニメーションするトランスフォーム ----
             var skels = new List<SkelData>();
             var meshPrims = new List<pxr.UsdPrim>();
+            var pcPrims = new List<pxr.UsdPrim>();      // 頂点アニメーション（毎フレームの頂点位置）のあるメッシュ
             var animXf = new List<pxr.UsdPrim>();
             var times = new SortedSet<double>();
             foreach (pxr.UsdPrim p in stage.Traverse())
             {
                 string tn = (string)p.GetTypeName();
-                if (tn == "Mesh") meshPrims.Add(p);
+                if (tn == "Mesh")
+                {
+                    meshPrims.Add(p);
+                    var pa = p.GetAttribute(new pxr.TfToken("points"));
+                    if (pa != null && pa.IsValid() && pa.GetNumTimeSamples() > 1) { pcPrims.Add(p); foreach (var t in Times(pa)) times.Add(t); }
+                }
                 if (tn == "Skeleton")
                 {
                     var sd = new SkelData { skel = p };
@@ -194,12 +200,17 @@ namespace StockPasteUsd
             var root = go.transform;
             var rootInvAtPaste = root.worldToLocalMatrix;
             // ルートのオブジェクトに当たるプリム（既定のプリムの子と go の子の名前がそろっていれば既定のプリム）
+            // Humanoid.MakeNamesUnique が改名した名前か（"<名前>_Skeleton"・重なった名前の "<名前>_2"）。
+            // ルートと同じ名前の子も "_2" になる（2026-12-19 U12 で再現: /final_blender/pc_wave/pc_wave が見つからない）
+            bool Renamed(string have, string want) =>
+                have == want + "_Skeleton" || System.Text.RegularExpressions.Regex.IsMatch(have, "^" + System.Text.RegularExpressions.Regex.Escape(want) + "_[0-9]+$");
             var defPrim = stage.GetDefaultPrim();
             pxr.UsdPrim rootPrim = stage.GetPseudoRoot();
             if (defPrim != null && defPrim.IsValid())
             {
                 var kids = new HashSet<string>(); foreach (pxr.UsdPrim c in defPrim.GetChildren()) kids.Add(UsdNames.Decode((string)c.GetName()));
-                int hit = 0; foreach (Transform c in root) if (kids.Contains(c.name)) hit++;
+                // 直下の子が全部改名されていても既定のプリムとみなす（自動点検 1625 No.1: A → A_2・B → B_Skeleton で /A/A が見つからなかった）
+                int hit = 0; foreach (Transform c in root) if (kids.Contains(c.name) || kids.Any(k => Renamed(c.name, k))) hit++;
                 if (hit > 0) rootPrim = defPrim;
             }
             Transform FindPrim(pxr.UsdPrim p)
@@ -208,11 +219,26 @@ namespace StockPasteUsd
                 if (p.GetPath().ToString() == rp) return root;
                 var chain = new List<string>();
                 for (var q = p; q.IsValid() && q.GetPath().ToString() != rp && !q.IsPseudoRoot(); q = q.GetParent()) chain.Insert(0, UsdNames.Decode((string)q.GetName()));
+                // 一番上の prim が 1 つだけで、それ自体が形（Maya は transform と shape を 1 つの Mesh に書く）のとき、
+                // 読み込み側はそれを入れ物にせず root そのものにする → root を defaultPrim とみなす
+                // （2026-12-19 実測: Maya で動く球 1 つをストック → Unity で「オブジェクトが見つかりません /maya_check_sphere」）
+                if (chain.Count > 0 && defPrim != null && defPrim.IsValid() && rootPrim.IsPseudoRoot()
+                    && chain[0] == UsdNames.Decode((string)defPrim.GetName()))
+                {
+                    bool asChild = false;
+                    foreach (Transform c in root) if (c.name == chain[0] || c.name.Replace(':', '_') == chain[0] || Renamed(c.name, chain[0])) { asChild = true; break; }
+                    if (!asChild) chain.RemoveAt(0);
+                }
                 var t = root;
                 foreach (var n in chain)
                 {
                     Transform nx = null;
                     foreach (Transform c in t) if (c.name == n || c.name.Replace(':', '_') == n) { nx = c; break; }
+                    // Humanoid.MakeNamesUnique が改名したもの（同じ名前の子を 1 つ持つ入れ物 → "<名前>_Skeleton"、
+                    // 重なった名前 → "<名前>_2" など）。完全に一致するものが無いときだけ
+                    if (nx == null)
+                        foreach (Transform c in t)
+                            if (Renamed(c.name, n)) { nx = c; break; }
                     if (nx == null) return null;
                     t = nx;
                 }
@@ -276,15 +302,29 @@ namespace StockPasteUsd
                     nodes.Add((bones[i], t => SkelWorld(t)[ii], restW[i] * skelRest));
                 }
             }
+            // 静止時（読み込み側が置いた姿勢）の時刻: 動く xformOp に既定値（時刻なしの値）が無ければ、読み込み側は開始時刻の値で置く。
+            // 既定の時刻で計算すると単位行列になり、オフセットがずれて動きが飛ぶ（2026-12-17 実測: Blender のカメラが y = 9.6 m に飛んだ）
+            double RestT(pxr.UsdPrim p)
+            {
+                for (var q = p; q != null && q.IsValid() && !q.IsPseudoRoot(); q = q.GetParent())
+                    foreach (pxr.UsdAttribute a in q.GetAttributes())
+                    {
+                        if (!((string)a.GetName()).StartsWith("xformOp:") || a.GetNumTimeSamples() == 0) continue;
+                        var d = a.Get(pxr.UsdTimeCode.Default());
+                        if (d == null || d.IsEmpty()) return timeList[0];
+                    }
+                return pxr.UsdTimeCode.Default().GetValue();
+            }
             foreach (var p in animXf)
             {
                 var tr = FindPrim(p);
                 if (tr == null) { Debug.LogWarning("[StockPasteUSD] アニメーション: オブジェクトが見つかりません " + p.GetPath()); continue; }
                 var pp = p;
+                double rt = RestT(pp);
                 if (tr == root)
-                    nodes.Add((tr, t => WorldOf(pp, t), WorldOf(pp, pxr.UsdTimeCode.Default().GetValue())));
+                    nodes.Add((tr, t => WorldOf(pp, t), WorldOf(pp, rt)));
                 else
-                    nodes.Add((tr, t => WorldOf(pp, t) * RootInv(t), WorldOf(pp, pxr.UsdTimeCode.Default().GetValue()) * (rootPrim.IsPseudoRoot() ? M4.Identity() : Inv(WorldOf(rootPrim, pxr.UsdTimeCode.Default().GetValue())))));
+                    nodes.Add((tr, t => WorldOf(pp, t) * RootInv(t), WorldOf(pp, rt) * (rootPrim.IsPseudoRoot() ? M4.Identity() : Inv(WorldOf(rootPrim, rt)))));
             }
 
             // ペーストした時点の Unity 側の行列（ルート基準）と、USD のレストとの差（右から掛けるオフセット）
@@ -308,6 +348,10 @@ namespace StockPasteUsd
                     {
                         var g = Matrix4x4.zero; g[3, 3] = 1;
                         for (int r = 0; r < 3; r++) g[r, pm[r]] = (sgn >> r & 1) == 0 ? 1 : -1;
+                        // 回転だけ（行列式 +1）。右手系 → 左手系の反転は ToUnity の X 反転で済んでいるので、G に反転が入ると
+                        // 鏡に映した動きになる（Z-up で静止時のボーンが一直線のとき、反転と回転の区別がつかず反転が選ばれていた。
+                        // 2026-12-17 実測: Blender の腕がカメラに向かって曲がるのに、Unity では反対向き）
+                        if (g.determinant < 0) continue;
                         double e = Err(g);
                         if (e < best && best - e > 1e-6 * size) { best = e; G = g; }
                     }
@@ -344,6 +388,16 @@ namespace StockPasteUsd
             var clip = new AnimationClip { name = clipName, frameRate = (float)tcps };
             int keyed = 0;
             var curves = new Dictionary<(string path, string prop), List<Keyframe>>();
+            var pathTr = new Dictionary<string, Transform>();
+            // 貼った時点の値（カーブを書かないと、この値のまま残る）
+            float Pasted(string path, string prop)
+            {
+                var tr = pathTr[path];
+                var c = prop.Substring(prop.LastIndexOf('.') + 1);
+                if (prop.StartsWith("m_LocalRotation")) { var q = tr.localRotation; return c == "x" ? q.x : c == "y" ? q.y : c == "z" ? q.z : q.w; }
+                var v = prop.StartsWith("m_LocalPosition") ? tr.localPosition : tr.localScale;
+                return c == "x" ? v.x : c == "y" ? v.y : v.z;
+            }
             foreach (var t in timeList)
             {
                 float sec = (float)((t - start) / tcps);
@@ -351,6 +405,7 @@ namespace StockPasteUsd
                 {
                     var local = tr == root ? UnityRel(tr, t) : ParentRel(tr, t).inverse * UnityRel(tr, t);                    Decompose(local, out var pos, out var rot, out var scl);
                     string path = AnimationUtility.CalculateTransformPath(tr, root);
+                    pathTr[path] = tr;
                     void K(string prop, float v) { if (!curves.TryGetValue((path, prop), out var l)) curves[(path, prop)] = l = new List<Keyframe>(); l.Add(new Keyframe(sec, v)); }
                     K("m_LocalPosition.x", pos.x); K("m_LocalPosition.y", pos.y); K("m_LocalPosition.z", pos.z);
                     K("m_LocalRotation.x", rot.x); K("m_LocalRotation.y", rot.y); K("m_LocalRotation.z", rot.z); K("m_LocalRotation.w", rot.w);
@@ -371,12 +426,24 @@ namespace StockPasteUsd
             foreach (var kv in curves)
             {
                 var keys = kv.Value;
-                // 変化しないものは書かない（クリップを小さくする）。ただし位置・回転・スケールは成分をそろえて書く
+                // 変化せず、貼った時点の値と同じものは書かない（クリップを小さくする）。ただし位置・回転・スケールは成分をそろえて書く
                 // （Unity は Transform の位置・スケールを 3 成分まとめて扱い、書かなかった成分を 0 にしてしまう。
-                //  例: 左右に離れたボーンの X が 0 になり、手足が中央に寄る）
+                //  例: 左右に離れたボーンの X が 0 になり、手足が中央に寄る）。
+                // 動かなくても、貼った時点（レスト）と違う姿勢で止まっているボーンは書く（2026-12-17 実測: 焼き込んだリグの
+                // スカート・リボンの先が、Blender・USD の正解から最大 32 cm ずれていた）
                 var group = kv.Key.prop.Substring(0, kv.Key.prop.LastIndexOf('.'));
                 var comps = group == "m_LocalRotation" ? new[] { "x", "y", "z", "w" } : new[] { "x", "y", "z" };
-                if (comps.All(c => curves.TryGetValue((kv.Key.path, group + "." + c), out var cl) && cl.All(k => Mathf.Abs(k.value - cl[0].value) < 1e-6f))) continue;
+                bool still = comps.All(c => curves.TryGetValue((kv.Key.path, group + "." + c), out var cl) && cl.All(k => Mathf.Abs(k.value - cl[0].value) < 1e-6f));
+                if (still)
+                {
+                    float sign = 1f;
+                    if (group == "m_LocalRotation")
+                    {
+                        float dot = 0; foreach (var c in comps) dot += curves[(kv.Key.path, group + "." + c)][0].value * Pasted(kv.Key.path, group + "." + c);
+                        sign = dot < 0 ? -1f : 1f;      // q と -q は同じ回転
+                    }
+                    if (comps.All(c => Mathf.Abs(curves[(kv.Key.path, group + "." + c)][0].value - sign * Pasted(kv.Key.path, group + "." + c)) < 1e-5f)) continue;
+                }
                 var curve = new AnimationCurve(keys.ToArray());
                 for (int i = 0; i < curve.length; i++)
                 {
@@ -435,6 +502,15 @@ namespace StockPasteUsd
                     }
                 }
             }
+            // ---- 頂点アニメーション（頂点キャッシュ） ----
+            foreach (var mp in pcPrims)
+            {
+                var tr = FindPrim(mp);
+                if (tr == null) { Debug.LogWarning("[StockPasteUSD] 頂点アニメーション: オブジェクトが見つかりません " + mp.GetPath()); continue; }
+                try { keyed += PointCache(mp, tr, root, timeList, start, tcps, clip, outDir); }
+                catch (Exception e) { Debug.LogWarning("[StockPasteUSD] 頂点アニメーションを付けられません（" + tr.name + "）: " + e.Message); }
+            }
+
             if (keyed == 0) return null;
             clip.EnsureQuaternionContinuity();
             var settings = AnimationUtility.GetAnimationClipSettings(clip);
@@ -465,6 +541,177 @@ namespace StockPasteUsd
             AssetDatabase.SaveAssets();
             Debug.Log("[StockPasteUSD] アニメーション: " + timeList.Count + " フレーム（" + tcps + " fps）・カーブ " + keyed + " 本 → " + clipPath);
             return clip;
+        }
+
+        // ---------------- 頂点キャッシュ → 複数フレームのブレンドシェイプ ----------------
+        // Unity には Alembic / Geometry Cache に当たる標準の仕組みが無い。各フレームの頂点位置を 1 つのブレンドシェイプの
+        // 中間フレーム（in-between）にして、クリップでウェイトを 100/N → 100 へ一定の速さで動かす。中間フレームの間は
+        // Unity が直線で補間するので、各フレームでは元の頂点位置と一致し、間はフレーム間の直線補間になる（USD の補間と同じ）。
+        // 頂点の数・つながりが変わるメッシュ（流体など）はできないので警告して飛ばす。
+        const string PointCacheShape = "pointcache";
+        const long PointCacheMaxValues = 30_000_000;    // 頂点数 × フレーム数の上限（約 360 MB。これを超えるとメッシュのアセットが大きすぎる）
+
+        static Vector3[] Pts(pxr.UsdAttribute a, double t)
+        {
+            var v = Val<pxr.VtVec3fArray>(a, t);
+            if (v == null) return null;
+            var r = new Vector3[v.size()];
+            for (int i = 0; i < r.Length; i++) { var p = v[i]; r[i] = new Vector3(p[0], p[1], p[2]); }
+            return r;
+        }
+
+        /// <summary>USD の頂点 → Unity のメッシュの頂点の対応。軸の入れ替え・反転（48 通り、Z-up → Y-up や X 反転）と
+        /// 一様なスケール・位置ずれを外接箱から求め、頂点位置で対応付ける。戻り値: Unity の頂点ごとの USD の頂点番号（-1 = 無し）</summary>
+        internal static int[] MapPoints(Vector3[] verts, Bounds vb, Vector3[] pts, out Matrix4x4 xf, out int hits)
+        {
+            xf = Matrix4x4.identity; hits = -1;
+            if (pts == null || pts.Length == 0 || verts.Length == 0) return null;
+            int[] best = null;
+            float cell = Mathf.Max(vb.size.magnitude, 1e-6f) * 2e-5f;
+            var perms = new[] { new[] { 0, 1, 2 }, new[] { 0, 2, 1 }, new[] { 1, 0, 2 }, new[] { 1, 2, 0 }, new[] { 2, 0, 1 }, new[] { 2, 1, 0 } };
+            foreach (var pm in perms)
+                for (int sgn = 0; sgn < 8; sgn++)
+                {
+                    var g = Matrix4x4.zero; g[3, 3] = 1;
+                    for (int r = 0; r < 3; r++) g[r, pm[r]] = (sgn >> r & 1) == 0 ? 1 : -1;
+                    var pb = new Bounds(g.MultiplyVector(pts[0]), Vector3.zero);
+                    for (int i = 1; i < pts.Length; i++) pb.Encapsulate(g.MultiplyVector(pts[i]));
+                    // スケールの候補: 外接箱の比と、単位の換算でよくある値（読み込み側は頂点を中心に寄せないので、位置ずれ 0 も試す。
+                    // 外接箱は読み込んだ時刻の形で少し違うことがあり、外接箱の中心から求めた位置ずれだけでは合わない）
+                    float sb = vb.size.magnitude / Mathf.Max(1e-9f, pb.size.magnitude);
+                    foreach (var s in new[] { sb, 1f, 0.01f, 100f })
+                    {
+                        // 外接箱の寸法が合わない向き・スケールは飛ばす（各軸の差が対角の 5% 以内）
+                        float tol = vb.size.magnitude * 0.05f;
+                        if (Mathf.Abs(pb.size.x * s - vb.size.x) > tol || Mathf.Abs(pb.size.y * s - vb.size.y) > tol || Mathf.Abs(pb.size.z * s - vb.size.z) > tol) continue;
+                        foreach (var off in new[] { Vector3.zero, vb.center - pb.center * s })   // pb は向きを直した後の外接箱
+                        {
+                            var m = Matrix4x4.Scale(Vector3.one * s) * g;
+                            m.SetColumn(3, new Vector4(off.x, off.y, off.z, 1));
+                            var map = Match(m, out int h);
+                            if (h > hits) { hits = h; best = map; xf = m; }
+                            if (h == verts.Length) return best;
+                        }
+                    }
+                }
+            return best;
+
+            int[] Match(Matrix4x4 m, out int h)
+            {
+                    var grid = new Dictionary<(long, long, long), int>(pts.Length);
+                    for (int i = 0; i < pts.Length; i++)
+                    {
+                        var q = m.MultiplyPoint3x4(pts[i]);
+                        var k = ((long)Math.Round(q.x / cell), (long)Math.Round(q.y / cell), (long)Math.Round(q.z / cell));
+                        if (!grid.ContainsKey(k)) grid[k] = i;
+                    }
+                    var map = new int[verts.Length]; h = 0;
+                    for (int v = 0; v < verts.Length; v++)
+                    {
+                        var p = verts[v]; long x = (long)Math.Round(p.x / cell), y = (long)Math.Round(p.y / cell), z = (long)Math.Round(p.z / cell);
+                        if (!grid.TryGetValue((x, y, z), out int found))
+                        {
+                            found = -1;
+                            for (int dx = -1; dx <= 1 && found < 0; dx++) for (int dy = -1; dy <= 1 && found < 0; dy++) for (int dz = -1; dz <= 1 && found < 0; dz++)
+                                if (grid.TryGetValue((x + dx, y + dy, z + dz), out var f2)) found = f2;
+                        }
+                        map[v] = found; if (found >= 0) h++;
+                    }
+                    return map;
+            }
+        }
+
+        static int PointCache(pxr.UsdPrim mp, Transform tr, Transform root, List<double> timeList, double start, double tcps, AnimationClip clip, string outDir)
+        {
+            var pa = mp.GetAttribute(new pxr.TfToken("points"));
+            var fvi = mp.GetAttribute(new pxr.TfToken("faceVertexIndices"));
+            if (fvi != null && fvi.IsValid() && fvi.GetNumTimeSamples() > 1)
+            { Debug.LogWarning("[StockPasteUSD] 頂点アニメーション: " + tr.name + " は面のつながりが毎フレーム変わるので付けられません（Unity は頂点の数が変わるメッシュを再生できません）"); return 0; }
+            var mf = tr.GetComponent<MeshFilter>(); var mr = tr.GetComponent<MeshRenderer>(); var smr = tr.GetComponent<SkinnedMeshRenderer>();
+            var mesh = smr != null ? smr.sharedMesh : mf != null ? mf.sharedMesh : null;
+            if (mesh == null) { Debug.LogWarning("[StockPasteUSD] 頂点アニメーション: " + tr.name + " にメッシュがありません"); return 0; }
+            if ((long)mesh.vertexCount * timeList.Count > PointCacheMaxValues)
+            { Debug.LogWarning("[StockPasteUSD] 頂点アニメーション: " + tr.name + " は大きすぎるので付けません（頂点 " + mesh.vertexCount + " × " + timeList.Count + " フレーム）"); return 0; }
+
+            // 対応付け: 読み込み側がどの時刻の形を使ったか分からないので、既定の値と最初のフレームの両方を試す
+            var verts = mesh.vertices; var vb = mesh.bounds;
+            int[] map = null; Matrix4x4 xf = Matrix4x4.identity; int hits = -1;
+            foreach (var pts0 in new[] { Pts(pa, pxr.UsdTimeCode.Default().GetValue()), Pts(pa, timeList[0]) })
+            {
+                var m = MapPoints(verts, vb, pts0, out var x, out var h);
+                if (m != null && h > hits) { map = m; xf = x; hits = h; }
+            }
+            if (map == null || hits < verts.Length * 0.95f)
+            { Debug.LogWarning("[StockPasteUSD] 頂点アニメーション: " + tr.name + " の頂点を対応付けられません（" + Math.Max(hits, 0) + "/" + verts.Length + "）"); return 0; }
+
+            // 同じ形のメッシュの共有（インスタンス化）を外して、このオブジェクト用のメッシュにする
+            var own = UnityEngine.Object.Instantiate(mesh); own.name = mesh.name + "_" + PointCacheShape;
+            int si = own.GetBlendShapeIndex(PointCacheShape);
+            if (si >= 0)
+            {
+                // 付け直し: 他のシェイプを残してこのシェイプだけ外す（Unity に「1 つだけ消す」API が無いので作り直す）
+                var keep = new List<(string, List<(float, Vector3[], Vector3[], Vector3[])>)>();
+                for (int s = 0; s < own.blendShapeCount; s++)
+                {
+                    if (s == si) continue;
+                    var fr = new List<(float, Vector3[], Vector3[], Vector3[])>();
+                    for (int f = 0; f < own.GetBlendShapeFrameCount(s); f++)
+                    {
+                        var d = new Vector3[own.vertexCount]; var n = new Vector3[own.vertexCount]; var tg = new Vector3[own.vertexCount];
+                        own.GetBlendShapeFrameVertices(s, f, d, n, tg); fr.Add((own.GetBlendShapeFrameWeight(s, f), d, n, tg));
+                    }
+                    keep.Add((own.GetBlendShapeName(s), fr));
+                }
+                own.ClearBlendShapes();
+                foreach (var (nm, fr) in keep) foreach (var (w, d, n, tg) in fr) own.AddBlendShapeFrame(nm, w, d, n, tg);
+            }
+            int N = timeList.Count;
+            var dv = new Vector3[verts.Length];
+            for (int k = 0; k < N; k++)
+            {
+                var pts = Pts(pa, timeList[k]);
+                if (pts == null) throw new Exception("フレーム " + timeList[k] + " の頂点が読めません");
+                for (int v = 0; v < verts.Length; v++)
+                {
+                    int pi = map[v];
+                    dv[v] = pi >= 0 && pi < pts.Length ? xf.MultiplyPoint3x4(pts[pi]) - verts[v] : Vector3.zero;
+                }
+                // フレーム k はウェイト 100·(k+1)/N。ウェイト 0（元のメッシュ）は使わない（読み込んだ形が最初のフレームと違うことがあるため）
+                own.AddBlendShapeFrame(PointCacheShape, 100f * (k + 1) / N, dv, null, null);
+            }
+            own.RecalculateBounds();
+            Directory.CreateDirectory(outDir);
+            var meshPath = outDir + "/" + Safe(tr.name) + "_" + PointCacheShape + ".asset";
+            var oldMesh = AssetDatabase.LoadAssetAtPath<Mesh>(meshPath);
+            if (oldMesh != null) { EditorUtility.CopySerialized(own, oldMesh); UnityEngine.Object.DestroyImmediate(own); own = oldMesh; }
+            else AssetDatabase.CreateAsset(own, meshPath);
+
+            // MeshRenderer → SkinnedMeshRenderer（ブレンドシェイプはスキンメッシュでしか再生できない）
+            if (smr == null)
+            {
+                var mats = mr != null ? mr.sharedMaterials : new Material[0];
+                var shadow = mr != null ? mr.shadowCastingMode : UnityEngine.Rendering.ShadowCastingMode.On;
+                if (mr != null) UnityEngine.Object.DestroyImmediate(mr);
+                if (mf != null) UnityEngine.Object.DestroyImmediate(mf);
+                smr = tr.gameObject.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMaterials = mats; smr.shadowCastingMode = shadow;
+            }
+            smr.sharedMesh = own;
+            smr.updateWhenOffscreen = true;         // 外接箱はウェイト 0 の形なので、動いた形が画面外判定で消えないように
+            si = own.GetBlendShapeIndex(PointCacheShape);
+            smr.SetBlendShapeWeight(si, 100f / N);
+
+            var keys = new Keyframe[N];
+            for (int k = 0; k < N; k++) keys[k] = new Keyframe((float)((timeList[k] - start) / tcps), 100f * (k + 1) / N);
+            var curve = new AnimationCurve(keys);
+            for (int i = 0; i < curve.length; i++)
+            {
+                AnimationUtility.SetKeyLeftTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
+                AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
+            }
+            clip.SetCurve(AnimationUtility.CalculateTransformPath(tr, root), typeof(SkinnedMeshRenderer), "blendShape." + PointCacheShape, curve);
+            Debug.Log("[StockPasteUSD] 頂点アニメーション: " + tr.name + "（頂点 " + verts.Length + " × " + N + " フレーム）→ ブレンドシェイプ「" + PointCacheShape + "」 " + meshPath);
+            return 1;
         }
 
         // スケール（half3[]）。文字列経由で読む（half 型の変換がバージョンで違うため）
