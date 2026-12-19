@@ -73,6 +73,21 @@ function Write-SpuText($path, $text, $enc) {
 #    contains non-ASCII characters (e.g. a localized "Documents" folder or a Japanese user name).
 Write-Step 'files'
 function Install-SpuFiles($dst) {
+    # Never delete the files we copy from: the installer may run from the install folder itself
+    # (zip extracted to D:\Tools\StockPasteUSD and installed there). External review 2026-12-17 No.3.
+    $srcFull = [IO.Path]::GetFullPath($src).TrimEnd('\', '/')
+    $dstFull = [IO.Path]::GetFullPath($dst).TrimEnd('\', '/')
+    if ([string]::Equals($srcFull, $dstFull, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "NOTE: the installer runs from the install folder - the program files are already in place"
+        return
+    }
+    foreach ($d in 'stock_paste_usd', 'maya', 'max', 'blender', 'houdini', 'nuke', 'painter', 'unreal', 'unity') {
+        $to = (Join-Path $dstFull $d)
+        if ([string]::Equals($srcFull, $to, [StringComparison]::OrdinalIgnoreCase) -or
+            $srcFull.StartsWith($to + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "the installer folder is inside the install folder's '$d' folder, which would be replaced: $srcFull"
+        }
+    }
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     $probe = Join-Path $dst ('.write_test_' + [guid]::NewGuid().ToString('N'))
     Set-Content -Path $probe -Value 'x'
@@ -121,7 +136,7 @@ Invoke-SpuStep 'maya' {
     $mayaWant = @(Get-WantVersions 'maya')
     $mayaAll = @(Get-SpuMayaVersions)
     $mayaInstalled = Test-SpuMayaInstalled
-    $modLine = "+ StockPasteUSD 3.5.0 $dstFwd/maya`r`n"
+    $modLine = "+ StockPasteUSD 4.1.1 $dstFwd/maya`r`n"
     $mayaShared = ($mayaWant -contains '*') -or ($mayaAll.Count -gt 0 -and @($mayaAll | Where-Object { $mayaWant -notcontains $_ }).Count -eq 0)
     $dirs = @(Get-SpuMayaAppDirs)
     if ($mayaWant.Count -eq 0) {

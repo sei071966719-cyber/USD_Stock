@@ -52,6 +52,51 @@ def main_window():
     return None
 
 
+# 一覧ウィンドウ（ui_tk。Unreal の Python には PySide が無いので tkinter）で出さない項目:
+# Unreal からのストックは今のポーズだけ・スケルタルメッシュは常にスケルトンごと書き出す（README の既知の制限）
+UI_HIDE = ("animation_only", "animation", "rig")
+
+
+def ui_pump(fn):
+    """fn を毎フレーム呼ぶ（tkinter のウィンドウを Unreal の画面の更新に合わせて動かす）。戻り値: 止める関数"""
+    h = unreal.register_slate_post_tick_callback(lambda dt: fn())
+
+    def stop():
+        unreal.unregister_slate_post_tick_callback(h)
+    return stop
+
+
+def owner_hwnd():
+    """Unreal のメインウィンドウ（この処理の、見えていて最も大きいトップレベルのウィンドウ）の HWND。無ければ None"""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    pid, best = os.getpid(), [None, 0]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _lp):
+        p = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value == pid and u.IsWindowVisible(hwnd) and not u.GetWindow(hwnd, 4):     # 4 = GW_OWNER（持ち主の無いもの）
+            r = wintypes.RECT()
+            u.GetWindowRect(hwnd, ctypes.byref(r))
+            area = (r.right - r.left) * (r.bottom - r.top)
+            if area > best[1]:
+                best[:] = [hwnd, area]
+        return True
+    u.EnumWindows(each, 0)
+    return best[0]
+
+
+def show_window():
+    if not ensure_usd_importer("window"):      # 無効なら有効にして再起動（開き直したらこの画面を開く）
+        return None
+    from . import ui_tk
+    return ui_tk.show_window()
+
+
 def notify(text, error=False, big=False):
     (unreal.log_error if error else unreal.log)("[StockPasteUSD] " + text)
 
@@ -91,15 +136,27 @@ def selection_names():
 # --------------------------------------------------------------------------------------
 # 書き出し
 # --------------------------------------------------------------------------------------
+def _editor_only(c):
+    """エディターだけに見えるコンポーネント（カメラの本体の形 CameraProxyMeshComponent など）。書き出さない"""
+    try:
+        return bool(c.get_editor_property("is_editor_only"))
+    except Exception:
+        return False
+
+
 def _mesh_components():
     """選択アクターのメッシュ: (アクター, コンポーネント, アセット, スケルタルか)"""
     out = []
     for a in _selected_actors():
         for c in a.get_components_by_class(unreal.StaticMeshComponent):
+            if _editor_only(c):
+                continue
             m = c.get_editor_property("static_mesh")
             if m is not None:
                 out.append((a, c, m, False))
         for c in a.get_components_by_class(unreal.SkeletalMeshComponent):
+            if _editor_only(c):
+                continue
             m = None
             for prop in ("skeletal_mesh_asset", "skeletal_mesh", "skinned_asset"):
                 try:
@@ -118,6 +175,8 @@ def export_usd(path, o):
     選択アクターのスタティックメッシュを 1 つずつ USD に書き出し、配置（トランスフォーム）を付けて 1 つのステージにまとめる。
     UE は左手系なので、行列は Y を反転して右手系（USD）に直す。
     """
+    if not ensure_usd_importer("window"):
+        raise RuntimeError("USD Importer が使えるのはエディタの再起動のあとです")
     from pxr import Gf, Usd, UsdGeom
 
     comps = _mesh_components()
@@ -161,7 +220,9 @@ def export_usd(path, o):
         xf = UsdGeom.Xform.Define(stage, "/" + name)
         xf.AddTransformOp().Set(Gf.Matrix4d(*[v for row in vals for v in row]))
         # 参照先の既定 prim は Mesh 型なので、型を付けない子 prim で受ける（Xform に直接参照すると型が上書きされる）
-        geo = stage.DefinePrim(xf.GetPath().AppendChild("geo"))
+        # 子の名前はアクター名（重複なし）。全部「geo」だと、メッシュ名でマテリアルを結ぶ読み込み側（materials.json の bindings。
+        # Unity など）で、全部のメッシュが同じマテリアルになる（2026-12-17 実測で発見）
+        geo = stage.DefinePrim(xf.GetPath().AppendChild(name))
         geo.GetReferences().AddReference(exported[key])
         if o.get("materials"):
             _bind_materials(stage, geo, comp, mats)
@@ -222,12 +283,97 @@ def _texture_file(tex, folder):
     return out if os.path.isfile(out) else None
 
 
+def _tex_cs(tex):
+    """テクスチャのアセット → 共通マテリアルの色空間（"cs"）。元の色空間（ACEScg など）を付けたものはそれを返す"""
+    try:
+        cs = str(tex.get_editor_property("source_color_settings").get_editor_property("color_space")).split(".")[-1].split(":")[0]
+        for token, (space, _enc) in _SOURCE_SPACE.items():
+            if space == cs:
+                return token
+    except Exception:
+        pass
+    return "srgb_texture" if bool(tex.get_editor_property("srgb")) else "raw"
+
+
+def _extract_master(mi, folder, cm):
+    """このツールの共通の親（M_StockPasteUSD_*）のマテリアルインスタンスを、パラメーター名で読む（build_material の逆）。
+    親のグラフは Lerp / Multiply を通るので、ふつうの読み取り（つながったノードをたどる）では値が取れない"""
+    mel = unreal.MaterialEditingLibrary
+
+    def sc(n):
+        try:
+            return float(mel.get_material_instance_scalar_parameter_value(mi, n))
+        except Exception:
+            return 0.0
+
+    def vec(n):
+        v = mel.get_material_instance_vector_parameter_value(mi, n)
+        return [float(v.r), float(v.g), float(v.b), float(v.a)]
+
+    def tex(n):
+        if sc(n + "UseTex") < 0.5:
+            return None
+        t = mel.get_material_instance_texture_parameter_value(mi, n + "Tex")
+        f = _texture_file(t, folder) if t else None
+        return {"file": f, "cs": _tex_cs(t)} if f else None
+
+    T = tex("BaseColor")
+    cm["base_color"] = {"tex": dict(T, ch="rgb")} if T else {"value": vec("BaseColor")[:3]}
+    T, e = tex("Emissive"), vec("Emissive")[:3]
+    m_ = max(max(e), 0.0)
+    if T:
+        cm["emission_color"] = {"tex": dict(T, ch="rgb")}
+        cm["emission_weight"] = {"value": m_ / EMISSIVE_NITS}
+    elif m_ > 0:
+        cm["emission_color"] = {"value": [c / m_ for c in e]}
+        cm["emission_weight"] = {"value": m_ / EMISSIVE_NITS}
+    for key, pname, _dv in _SCALAR_KEYS:
+        T = tex(pname)
+        if T:
+            ch = vec(pname + "Channel")
+            T = dict(T, cs="raw", ch="rgba"[max(range(4), key=lambda i: ch[i])])
+            if sc(pname + "Invert") > 0.5:
+                T["invert"] = True
+            cm[key] = {"tex": T}
+        elif key != "opacity":
+            cm[key] = {"value": sc(pname)}
+    # Specular（0.5 = IOR 1.5 の反射率 4%）→ specular_weight（_ue_specular の逆。IOR 1.5・白のとき）
+    cm["specular_weight"] = {"value": sc("Specular") / 0.5}
+    if sc("NormalUseTex") > 0.5:
+        t = mel.get_material_instance_texture_parameter_value(mi, "NormalTex")
+        f = _texture_file(t, folder) if t else None
+        if f:
+            cm["normal"] = {"tex": {"file": f, "cs": "raw", "ch": "rgb"}, "strength": 1.0,
+                            "flip_y": not bool(t.get_editor_property("flip_green_channel"))}
+    return cm
+
+
+def _is_master_instance(mi):
+    p = mi
+    for _ in range(8):
+        if not isinstance(p, unreal.MaterialInstance):
+            return False
+        p = p.get_editor_property("parent")
+        # 今の版の親だけ（古い版の親 _v2 以前は Emissive の尺度が違う = nit ではない）
+        if p is not None and p.get_path_name().split(".")[0] in (MASTER, MASTER_CHAR):
+            return True
+    return False
+
+
 def extract_material(mi, folder):
     mel = unreal.MaterialEditingLibrary
     base = mi.get_base_material() if hasattr(mi, "get_base_material") else mi
     inst = mi if isinstance(mi, unreal.MaterialInstance) else None
     cm = {"name": mi.get_name(), "model": "unreal", "source_type": "UnrealMaterial"}
     MP = unreal.MaterialProperty
+    if inst is not None and _is_master_instance(inst):
+        _extract_master(inst, folder, cm)
+        try:
+            cm["native"] = {"app": "unreal", "ver": 1, "asset": mi.get_path_name(),
+                            "project": unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())}
+        except Exception:
+            pass
+        return cm
     for key, mp in _READ:
         try:
             expr = mel.get_material_property_input_node(base, getattr(MP, mp))
@@ -288,7 +434,15 @@ def extract_material(mi, folder):
         if P and key != "normal":
             cm[key] = P
     if "emission_color" in cm:
-        cm["emission_weight"] = {"value": 1.0}
+        # Unreal の Emissive は nit。共通マテリアルの画像の値へ（1 = EMISSIVE_NITS nit）。色はそのまま、強さで割る
+        P = cm["emission_color"]
+        if P.get("value") is not None and not P.get("tex"):
+            v = P["value"]
+            m_ = max(max(v), 0.0)
+            P["value"] = [c / m_ for c in v] if m_ > 0 else v
+            cm["emission_weight"] = {"value": m_ / EMISSIVE_NITS}
+        else:
+            cm["emission_weight"] = {"value": 1.0 / EMISSIVE_NITS}
     # Unreal 専用データ: 元のマテリアルアセットの場所。同じプロジェクトに貼るときは、それをそのまま使う
     try:
         cm["native"] = {"app": "unreal", "ver": 1, "asset": mi.get_path_name(),
@@ -339,6 +493,25 @@ _SLOTS = {"base_color": _MP.MP_BASE_COLOR, "metalness": _MP.MP_METALLIC, "specul
           "emission_color": _MP.MP_EMISSIVE_COLOR, "opacity": _MP.MP_OPACITY_MASK}
 
 
+# 色の画像の色空間（共通マテリアルの "cs"）→ UE のテクスチャの「元の色空間」。UE が作業色空間（sRGB / Rec.709）へ変換する。
+# ノード層の焼いた画像は、焼いたツールの作業色空間のリニア EXR（Maya = ACEScg）なので、これが無いと色相がずれる
+_SOURCE_SPACE = {"acescg": ("TCS_ACESAP1", "TSE_LINEAR"), "aces2065-1": ("TCS_ACESAP0", "TSE_LINEAR"),
+                 "lin_rec2020": ("TCS_REC2020", "TSE_LINEAR"), "lin_p3d65": ("TCS_P3D65", "TSE_LINEAR")}
+
+
+def _set_source_space(tex, token):
+    sp = _SOURCE_SPACE.get(str(token or "").lower())
+    if sp is None:
+        return
+    try:
+        s = tex.get_editor_property("source_color_settings")
+        s.set_editor_property("color_space", getattr(unreal.TextureColorSpace, sp[0]))
+        s.set_editor_property("encoding_override", getattr(unreal.TextureSourceEncoding, sp[1]))
+        tex.set_editor_property("source_color_settings", s)
+    except Exception as e:
+        core.log("テクスチャの色空間（%s）を設定できません: %s" % (token, e))
+
+
 def _import_texture(T, dest, data, normal, cache, sub="/Textures", dx=False):
     """
     画像をテクスチャのアセットにする。UE はノーマルマップの緑の反転をテクスチャのアセットの設定（flip_green_channel）で持つので、
@@ -381,6 +554,8 @@ def _import_texture(T, dest, data, normal, cache, sub="/Textures", dx=False):
                 tex.set_editor_property("srgb", token == "srgb_texture")
                 if data:
                     tex.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
+                else:
+                    _set_source_space(tex, token)
         except Exception:
             pass
     cache[key] = tex
@@ -401,10 +576,24 @@ def _sampler(tex, data, normal):
     return S.SAMPLERTYPE_VIRTUAL_COLOR if vt else S.SAMPLERTYPE_COLOR
 
 
-MASTER = ROOT + "/Master/M_StockPasteUSD_v2"
+# v3（v4.0.0）: 発光の画像にも Emissive（ベクトル）を掛けるようにした（発光の強さを画像にも効かせるため）。
+# 組み方が変わったので名前を変える（v2 の親を使っている既存のマテリアルはそのまま動く）
+MASTER = ROOT + "/Master/M_StockPasteUSD_v3"
 # キャラクター（スケルタルメッシュ）用: 光の当たらない側も少し明るくする（Subsurface の回り込み光）。
 # 横や上からの光だと、正面を向いた白目や顔の凹んだところが極端に暗くなり、元のツールで見た印象と違ってしまうため
-MASTER_CHAR = ROOT + "/Master/M_StockPasteUSD_Character_v2"
+MASTER_CHAR = ROOT + "/Master/M_StockPasteUSD_Character_v3"
+
+# 発光: 共通マテリアルの「画像の値」1 を何 nit で入れるか。Unreal の発光（Emissive）は nit、ライトは lux / cd なので、
+# ストックのライト（lights.py: 画像の値 1 = 683 nit）と同じ尺度にしないと、元のツールとライトとの明るさの比が変わる。
+# 実測（2026-12-17 UE 5.7.4、_test\matrix\units_emission_sss.md）: 平行光源 1 lux の白い拡散面 = 0.3181（= 1/π）、
+# Emissive 1.0 = 1.000（シーンカラー HDR、露出の掛かる前）→ Emissive は nit、ライトと同じ尺度
+EMISSIVE_NITS = 683.0     # = lights.K_LM
+# RectLight の cd: UE の RectLight は同じ cd の値で、正面の明るさが物理（ランバート面の正面の光度 I）の 2 倍になる。
+# 実測（2026-12-17 UE 5.7.4、_test\matrix\lights_unreal.md）: Blender の面光源 300 W・1 m 角・高さ 2 m の真下の床
+#   Blender Cycles 1.681 / UE（cd = P·683/π をそのまま）3.386 → 比 2.01。点光源・スポットは同じ換算で比 1.04〜1.10。
+# UE のドキュメントは「RectLight の Intensity は面積で平均した値」とだけ書いていて、係数は書いていない
+#   https://dev.epicgames.com/documentation/en-us/unreal-engine/using-physical-lighting-units-in-unreal-engine
+RECT_CD_SCALE = 0.5
 CHAR_WRAP = 0.25
 _SCALAR_KEYS = (("metalness", "Metal", 0.0), ("specular_roughness", "Rough", 0.5), ("opacity", "Opacity", 1.0))
 
@@ -507,7 +696,14 @@ def _master_material(character=False):
         v = node(E.MaterialExpressionVectorParameter, -600, parameter_name=pname,
                  default_value=unreal.LinearColor(0, 0, 0, 1))
         u = scalar(pname + "UseTex", 0.0)
-        res = lerp(v, "", t, "RGB", u)
+        if key == "emission_color":
+            # 発光の画像 × Emissive（強さ × 683 nit）。画像が無ければ Emissive そのもの
+            tv = node(E.MaterialExpressionMultiply, -400)
+            link(t, "RGB", tv, "A")
+            link(v, "", tv, "B")
+            res = lerp(v, "", tv, "", u)
+        else:
+            res = lerp(v, "", t, "RGB", u)
         mel.connect_material_property(res, "", prop)
         if character and key == "base_color":
             mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SUBSURFACE)
@@ -587,7 +783,7 @@ def build_material(cm, dest, cache, character=False):
     except Exception as e:
         core.log("共通マテリアルを作れません（個別に作ります）: %s" % e)
         master = None
-    if master is None or not _instance_ok(cm, dest, cache):
+    if master is None or _sss(cm) is not None or not _instance_ok(cm, dest, cache):
         return _build_material_graph(cm, dest, cache)
     mel = unreal.MaterialEditingLibrary
     tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -618,8 +814,11 @@ def build_material(cm, dest, cache, character=False):
         vec("BaseColor", P["value"])
     P = cm.get("emission_color") or {}
     w = float((cm.get("emission_weight") or {}).get("value", 0.0) or 0.0)
-    if not (P.get("tex") and tex_param("Emissive", P["tex"], False, False)) and P.get("value") is not None and w > 0:
-        vec("Emissive", [c * w for c in P["value"]])
+    if w > 0:
+        if P.get("tex") and tex_param("Emissive", P["tex"], False, False):
+            vec("Emissive", [w * EMISSIVE_NITS] * 3)          # 親で画像に掛かる
+        elif P.get("value") is not None:
+            vec("Emissive", [c * w * EMISSIVE_NITS for c in P["value"]])
     masked = False
     for key, pname, _ in _SCALAR_KEYS:
         P = cm.get(key) or {}
@@ -649,6 +848,70 @@ def build_material(cm, dest, cache, character=False):
     return mi
 
 
+def _sss(cm):
+    """SSS（共通言語 v2 の subsurface_*。v1 の写しでは "_v2_only"）が効いていれば (重み, 色, MFP の色, MFP の距離 cm)"""
+    from .matlang import schema
+    ex = cm.get("_v2_only") or cm
+
+    def val(name):
+        # 省いた値は共通言語の既定値。0 も値として使う（`or` で既定に戻さない。外部レビュー 2026-12-17 No.7 で再現）
+        v = (ex.get(name) or {}).get("value")
+        return schema.DEFAULT[name] if v is None else v
+    w = float(val("subsurface_weight"))
+    if w <= 1e-3:
+        return None
+    col = val("subsurface_color")
+    col = list(col) if isinstance(col, (list, tuple)) else [float(col)] * 3
+    r = float(val("subsurface_radius"))         # cm（matlang.units.LENGTH_PARAMS）
+    sc = val("subsurface_radius_scale")
+    if not isinstance(sc, (list, tuple)):
+        sc = [float(sc)] * 3
+    m = max(max(sc), 1e-6)
+    return min(w, 1.0), [float(c) for c in col[:3]], [float(c) / m for c in sc[:3]], r * m
+
+
+def _sss_profile(cm, dest, name):
+    """Subsurface Profile を作る。OpenPBR の MFP（subsurface_radius cm × subsurface_radius_scale）を
+    Unreal の Mean Free Path（色 × 距離）に、subsurface_color を Surface Albedo に入れる。
+    出典: FSubsurfaceProfileStruct「MeanFreePathDistance: in world/unreal units (cm)」
+      https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FSubsurfaceProfileStruct
+      「MeanFreePathColor: ... It is scaled by Mean Free path distance」（Python API）
+    World Unit Scale は「Control the scale of world/unreal units (cm)」→ Unreal の 1 単位 = 1 cm なので 1.0 にする
+    （既定は 0.1。実測 2026-12-17 UE 5.7.4: 0.1 では影側への回り込みがほぼ 0、1.0 で増えて Arnold に近づく。
+     Arnold よりは弱い = 画面空間の SSS の方式の差。_test\\matrix\\units_emission_sss.md）
+    影側へ抜ける光は、ライトの Transmission（create_lights で Movable・オン）と Extinction Scale（SSS_EXTINCTION）で足す
+    （_test\\matrix\\sss_match.md）"""
+    s = _sss(cm)
+    if s is None:
+        return None
+    w, col, mfp_col, mfp_cm = s
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    path = dest + "/Materials"
+    pname = "SSP_" + name
+    a = "%s/%s" % (path, pname)
+    if unreal.EditorAssetLibrary.does_asset_exist(a):
+        prof = unreal.load_asset(a)
+    else:
+        prof = tools.create_asset(pname, path, unreal.SubsurfaceProfile, unreal.SubsurfaceProfileFactory())
+    st = prof.get_editor_property("settings")
+    clamp = lambda v: max(0.0, min(1.0, v))
+    st.set_editor_property("enable_burley", True)
+    st.set_editor_property("enable_mean_free_path", True)
+    st.set_editor_property("surface_albedo", unreal.LinearColor(clamp(col[0]), clamp(col[1]), clamp(col[2]), 1.0))
+    st.set_editor_property("mean_free_path_color", unreal.LinearColor(mfp_col[0], mfp_col[1], mfp_col[2], 1.0))
+    st.set_editor_property("mean_free_path_distance", max(0.1, min(50.0, mfp_cm)))     # 文書の範囲 0.1〜50
+    st.set_editor_property("world_unit_scale", 1.0)
+    st.set_editor_property("extinction_scale", SSS_EXTINCTION)
+    prof.set_editor_property("settings", st)
+    return prof
+
+
+# 透過（影側へ抜ける光）の Extinction Scale（既定 1.0）。実測（_test\matrix\sss_match.md、UE 5.7.4、Movable の平行光源・透過あり）:
+# 半径 5 cm の球で Arnold（randomwalk）の影側の明るさとの誤差が MFP ×0.5 / ×1 / ×2 で 1.0 → 0.046 / 0.053 / 0.131、
+# 0.1 → 0.029 / 0.021 / 0.109。これより小さくしてもほぼ変わらない（0.02 で 0.033 / 0.020 / 0.105）
+SSS_EXTINCTION = 0.1
+
+
 def _build_material_graph(cm, dest, cache):
     mel = unreal.MaterialEditingLibrary
     tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -662,6 +925,20 @@ def _build_material_graph(cm, dest, cache):
         name = "%s_%d" % (base_name, i)
     mat = tools.create_asset(name, path, unreal.Material, unreal.MaterialFactoryNew())
     y = [0]
+    sss = _sss(cm)
+    if sss is not None:
+        try:
+            prof = _sss_profile(cm, dest, name[2:] if name.startswith("M_") else name)
+            mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SUBSURFACE_PROFILE)
+            mat.set_editor_property("subsurface_profile", prof)
+            if not (cm.get("opacity") or {}).get("tex"):
+                # Subsurface Profile では Opacity が SSS の効く割合（マスク）
+                n = mel.create_material_expression(mat, unreal.MaterialExpressionConstant, -300, -200)
+                n.set_editor_property("r", float(sss[0]))
+                mel.connect_material_property(n, "", _MP.MP_OPACITY)
+        except Exception as e:
+            core.log("SSS（Subsurface Profile）を作れません（SSS なしで組みます）: %s" % e)
+            sss = None
 
     def sample(T, data=False, normal=False, dx=False):
         tex = _import_texture(T, dest, data, normal, cache, dx=dx)
@@ -679,11 +956,24 @@ def _build_material_graph(cm, dest, cache):
             continue
         is_color = usdkit.KIND[key] == "c"
         T = P.get("tex")
+        if key == "emission_color":
+            ew = float((cm.get("emission_weight") or {}).get("value", 0.0) or 0.0)
+            if ew <= 0:
+                continue
         if T:
             n = sample(T, data=not is_color)
             if n is not None:
                 ch = T.get("ch", "rgb")
                 out = "RGB" if is_color else {"g": "G", "b": "B", "a": "A"}.get(ch, "R")
+                if key == "emission_color":
+                    # 発光の画像 × 強さ × 683 nit（EMISSIVE_NITS）
+                    k = mel.create_material_expression(mat, unreal.MaterialExpressionConstant, -400, y[0])
+                    k.set_editor_property("r", ew * EMISSIVE_NITS)
+                    mul = mel.create_material_expression(mat, unreal.MaterialExpressionMultiply, -250, y[0] - 200)
+                    mel.connect_material_expressions(n, out, mul, "A")
+                    mel.connect_material_expressions(k, "", mul, "B")
+                    mel.connect_material_property(mul, "", prop)
+                    continue
                 if T.get("invert"):
                     inv = mel.create_material_expression(mat, unreal.MaterialExpressionOneMinus, -250, y[0] - 200)
                     mel.connect_material_expressions(n, out, inv, "")
@@ -696,11 +986,14 @@ def _build_material_graph(cm, dest, cache):
         v = P.get("value")
         if v is None or key == "opacity":
             continue
+        if key == "base_color" and sss is not None:
+            # OpenPBR: subsurface_weight の分だけ拡散が SSS に置き換わり、その色は subsurface_color
+            v = [b * (1.0 - sss[0]) + s * sss[0] for b, s in zip(v, sss[1])]
         if key == "emission_color":
             w = float((cm.get("emission_weight") or {}).get("value", 0.0) or 0.0)
             if w <= 0:
                 continue
-            v = [c * w for c in v]
+            v = [c * w * EMISSIVE_NITS for c in v]
         if is_color:
             n = mel.create_material_expression(mat, unreal.MaterialExpressionConstant3Vector, -300, y[0])
             n.set_editor_property("constant", unreal.LinearColor(max(0.0, v[0]), max(0.0, v[1]), max(0.0, v[2]), 1.0))
@@ -806,9 +1099,8 @@ def import_usd(path, mats, o):
                 pass
         task.options = opts
     except Exception:
-        if enable_usd_importer(ask=True):
-            raise RuntimeError("USD Importer を有効にしました。エディタを再起動してからもう一度ペーストしてください")
-        raise RuntimeError("USD Importer プラグインが有効になっていません（Edit > Plugins > USD Importer）")
+        ensure_usd_importer("window")
+        raise RuntimeError("USD Importer が使えるのはエディタの再起動のあとです。開き直してからもう一度ペーストしてください")
     actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     before = set(a.get_path_name() for a in actor_sub.get_all_level_actors())
     tm = [("start", time.time())]
@@ -886,6 +1178,29 @@ def import_usd(path, mats, o):
                     changed = True
             if changed:
                 mesh.set_editor_property("materials", slots)
+        # 同じ形のメッシュはアセットを共有する（share_assets_for_identical_prims）。マテリアルが違うものは、USD Importer が
+        # コンポーネントの「上書きマテリアル」に仮のマテリアルを入れている。これも差し替える（しないと下で仮のものが消され、
+        # 共有したメッシュのマテリアル = 別のオブジェクトのマテリアルで表示される。2026-12-17 UE 5.7.4 で確認）
+        for a_ in actor_sub.get_all_level_actors():
+            if a_.get_path_name() in before:
+                continue
+            for comp in a_.get_components_by_class(unreal.MeshComponent):
+                try:
+                    over = list(comp.get_editor_property("override_materials"))
+                except Exception:
+                    continue
+                if not any(over):
+                    continue
+                mesh = comp.get_editor_property("static_mesh") if isinstance(comp, unreal.StaticMeshComponent) else None
+                names = [s.get_editor_property("material_slot_name") for s in mesh.get_editor_property("static_materials")] \
+                    if mesh is not None else []
+                for i, mi_ in enumerate(over):
+                    if mi_ is None:
+                        continue
+                    m = material_for(names[i] if i < len(names) else mi_.get_name(), mi_,
+                                     character=isinstance(comp, unreal.SkeletalMeshComponent))
+                    if m is not None:
+                        comp.set_material(i, m)
         tm.append(("assign", time.time()))
         # USD Importer が仮に作ったマテリアルインスタンス（スタブ由来）は、差し替えたあと使われないので消す。
         # 1 つずつ delete_asset すると毎回参照の検索とガベージコレクションが走って非常に遅い（59 個で 26 秒）ので、まとめて消す
@@ -917,6 +1232,13 @@ def import_usd(path, mats, o):
         core.log("スケルタルメッシュ: %s" % ", ".join("%s（モーフ %d）" % (m.get_name(), _morph_count(m)) for m in skels))
     # アニメーション（キャラ全体の移動・ボーン・モーフ）はレベルシーケンスに入る。開いて再生できるようにレベルに置く
     seqs = [a for a in loaded if isinstance(a, unreal.LevelSequence)]
+    # USD Importer はレイヤーごとにシーケンスを作り、ルートのレイヤーのシーケンス（LS_<読み込んだファイル名>）が
+    # サブレイヤーのもの（LS_stock など）をサブシーケンスとして持つ。両方置くと同じアクターを 2 つのシーケンスが動かすので、
+    # ルートのものだけ置く（2026-12-17 Maya のストックで確認）
+    stem = "LS_" + os.path.splitext(os.path.basename(path))[0]
+    top = [s_ for s_ in seqs if s_.get_name() == stem]
+    if top:
+        seqs = top
     for seq in seqs:
         try:
             sa = actor_sub.spawn_actor_from_class(unreal.LevelSequenceActor, unreal.Vector(0, 0, 0))
@@ -937,6 +1259,10 @@ def import_usd(path, mats, o):
     for a in new:
         if a.get_actor_label().startswith("stockPasteUSD_"):
             a.set_actor_label(name)
+    try:
+        _fix_ortho_cameras([path], new)
+    except Exception as e:
+        core.log("正投影のカメラを直せません: %s" % e)
     if new:
         actor_sub.set_selected_level_actors(new)
     tm.append(("actors", time.time()))
@@ -951,6 +1277,38 @@ def import_usd(path, mats, o):
 #   強さ（lights.unreal_values）: 点・スポット・面光源 = cd（Candelas）、平行光源 = lux、SkyLight = 倍率
 #   色: UE の light_color は「フィルター」（強さ × 色）。色温度は色に焼き込む（UE の色温度の正規化は UsdLux と違うため）
 # --------------------------------------------------------------------------------------
+def _fix_ortho_cameras(paths, new):
+    """USD Importer は正投影のカメラも CineCamera（透視）にする。USD の projection = orthographic のカメラを
+    正投影（ProjectionMode ORTHOGRAPHIC、OrthoWidth = 見える幅 cm）に直す。幅はストックの値（track.read_track の hap = ワールドの mm）"""
+    from . import track
+    cams = {}
+    for p in paths:
+        try:
+            for C in track.read_track(p, include_plain_xforms=False)["cameras"]:
+                if C.get("ortho"):
+                    cams[C["name"]] = C
+        except Exception:
+            continue
+    if not cams:
+        return
+    done = []
+    for a in new:
+        if not isinstance(a, unreal.CameraActor):
+            continue
+        C = cams.get(a.get_actor_label()) or cams.get(re.sub(r"\d+$", "", a.get_actor_label()))
+        if C is None:
+            continue
+        comp = a.get_component_by_class(unreal.CameraComponent)
+        comp.set_editor_property("projection_mode", unreal.CameraProjectionMode.ORTHOGRAPHIC)
+        s0 = C["samples"][0]
+        comp.set_editor_property("ortho_width", float(s0["hap"]) / 10.0)          # mm → cm
+        if len(set(round(s["hap"], 6) for s in C["samples"])) > 1:
+            core.log("カメラ %s: 正投影の幅のアニメーションは Unreal では最初の値だけにします" % C["name"])
+        done.append(C["name"])
+    if done:
+        core.log("正投影のカメラ: %s" % ", ".join(done))
+
+
 def _ue_vec(v):
     return unreal.Vector(float(v[0]), -float(v[1]), float(v[2]))
 
@@ -1048,7 +1406,7 @@ def create_lights(ls, o, dest, folder):
                 _set(comp, "source_width", w * 100.0)
                 _set(comp, "source_height", h * 100.0)
                 _set(comp, "intensity_units", unreal.LightUnits.CANDELAS)
-                _set(comp, "intensity", inten)
+                _set(comp, "intensity", inten * RECT_CD_SCALE)
                 if t != "rect":
                     core.log("Unreal: %s（%s）は同じ面積の四角形のライトにします" % (l["name"], t))
             else:
@@ -1072,6 +1430,14 @@ def create_lights(ls, o, dest, folder):
             if comp is None:
                 continue
             if t != "dome":
+                # Movable・透過あり: Subsurface Profile のマテリアルを光が抜ける（影側が明るくなる）のは、
+                # Transmission をオンにした Movable のライトだけ（UE の Light の Transmission「Requires light to be movable」。
+                # 実測: Stationary では透過なしと同じ。_test\matrix\sss_match.md）
+                try:
+                    comp.set_mobility(unreal.ComponentMobility.MOVABLE)
+                except Exception:
+                    pass
+                _set(comp, "transmission", True)
                 _ue_color(comp, col_n)
                 _set(comp, "cast_shadows", bool(l.get("shadow", True)))
                 _set(comp, "diffuse_scale", float(l.get("diffuse", 1.0)))
@@ -1144,6 +1510,163 @@ def _inv(m):
                 f = a[r][c]
                 a[r] = [x - f * y for x, y in zip(a[r], a[c])]
     return [r[4:] for r in a]
+
+
+# コントローラーの形 → Control Rig のシェイプライブラリ（既定の DefaultGizmoLibraryNormalized）。平らな形は XY 面・半径 50、
+# 箱は 100 の立方体（2026-12-17 Unreal 5.7.4 でメッシュのバウンディングボックスを測った）
+_CR_SHAPES = {"circle": "Circle_Thick", "square": "Square_Thick", "box": "Box_Thick"}
+_CR_SHAPE_HALF = 50.0
+
+
+def _cr_keys_text(kind, names):
+    return "(" + ",".join('(Type=%s,Name="%s")' % (kind, n) for n in names) + ")"
+
+
+def _cr_build_graph(bp, pairs):
+    """フォワード（コントロール → ボーン）とバックワード（ボーン → コントロール）を、配列のノード 1 組ずつで作る
+    （ボーンごとにノードを作ると数百個になり遅い）。pairs は親から順。バックワードがあるので、
+    Sequencer の「Control Rig にベイク」で今の動きをコントロールのキーにできる"""
+    ctrlr = bp.get_controller_by_name("RigVMModel")
+    V2 = unreal.Vector2D
+    bones = _cr_keys_text("Bone", [b for b, _ in pairs])
+    ctrls = _cr_keys_text("Control", [c for _, c in pairs])
+    ctrlr.add_unit_node_from_struct_path("/Script/ControlRig.RigUnit_BeginExecution", "Execute", V2(0, 0), "Forward")
+    ctrlr.add_unit_node_from_struct_path("/Script/ControlRig.RigUnit_InverseExecution", "Execute", V2(0, 400), "Backward")
+    for event, tag, y0, src, dst in (("Forward", "F", 0, ctrls, bones), ("Backward", "B", 400, bones, ctrls)):
+        gn, sn = tag + "_Get", tag + "_Set"
+        ctrlr.add_unit_node_from_struct_path("/Script/ControlRig.RigUnit_GetTransformItemArray", "Execute", V2(250, y0 + 150), gn)
+        ctrlr.add_unit_node_from_struct_path("/Script/ControlRig.RigUnit_SetTransformItemArray", "Execute", V2(600, y0), sn)
+        ctrlr.set_pin_default_value(gn + ".Items", src, True)
+        ctrlr.set_pin_default_value(sn + ".Items", dst, True)
+        # グローバルで渡す。コントロールはボーンと同じ親子（親 = 親のボーンのコントロール）なので、
+        # コントロールのグローバルはボーンの今の姿勢に左右されず、配列でまとめて読んでよい
+        ctrlr.add_link(gn + ".Transforms", sn + ".Transforms")
+        ctrlr.add_link(event + ".ExecutePin", sn + ".ExecutePin")
+
+
+def apply_controls(data, new, o):
+    """焼き込んだリグのコントローラー: スケルタルメッシュから Control Rig を作り、Maya のコントローラーの形に近い
+    シェイプ（円・四角・箱。大きさ・向き・位置を合わせる）のコントロールを、それが動かすボーンに付ける（FK）。
+    Maya のコントローラーが無いボーンにも、形を隠したコントロールを付ける（Control Rig のトラックは全ボーンを
+    初期の姿勢から作り直すので、付けないボーンは動きを失う。2026-12-17 実リグのスカートで確認）。
+    アニメーションがあれば、レベルシーケンスで Control Rig にベイクする（コントロールのキーで直せる）。
+    Control Rig のシェイプは決まった形から選ぶので、カーブの形そのものではない"""
+    from . import controls as ctl
+    labels = set(new or [])
+    es = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actors = [a for a in es.get_all_level_actors() if a.get_actor_label() in labels]
+    comps = [(a, c) for a in actors for c in a.get_components_by_class(unreal.SkeletalMeshComponent)
+             if c.get_editor_property("skeletal_mesh")]
+    if not comps:
+        core.log("コントローラー: スケルタルメッシュがありません")
+        return 0
+    n_done = 0
+    for actor, comp in comps:
+        sk = comp.get_editor_property("skeletal_mesh")
+        bp = unreal.ControlRigBlueprintFactory.create_control_rig_from_skeletal_mesh_or_skeleton(sk)
+        if bp is None:
+            core.log("コントローラー: Control Rig を作れません（%s）" % sk.get_name())
+            continue
+        h, hc = bp.hierarchy, bp.get_hierarchy_controller()
+        bones = list(h.get_bones(True))
+        rest = {}
+        for k in bones:
+            t = h.get_global_transform(k, True)
+            rest[str(k.name)] = (t.translation.x, t.translation.y, t.translation.z)
+        m = ctl.space_map(data, rest, mirror=True)        # Unreal は左手系
+        if m is None:
+            core.log("コントローラー: ボーンの対応が取れません")
+            continue
+        f, err, npts = m
+        core.log("コントローラー: ストック → Unreal の空間（ボーン %d 本で合わせた誤差 %.4g）" % (npts, err))
+        names = list(rest)
+        by_bone = {}
+        for c in data["controls"]:
+            bn = ctl.bone_for(c, names)
+            if bn is not None:
+                by_bone.setdefault(bn, []).append(c)
+        pairs, used, n_shape, ctrl_of = [], set(names), 0, {}
+        for k in bones:                                    # 親から順（フォワードで親のボーンを先に動かす）
+            bn = str(k.name)
+            cs = by_bone.get(bn)
+            if cs:
+                # 1 本のボーンに複数（FK の円と IK の箱など）: 決まった形 1 つで近似するので、直接つながったものを優先して 1 つの形にする
+                cs = sorted(cs, key=lambda c_: c_.get("how") != "link")
+            shp = ctl.fit_shape([f(p) for crv in cs[0]["curves"] for p in crv["poly"]]) if cs else None
+            st = unreal.RigControlSettings()
+            st.control_type = unreal.RigControlType.EULER_TRANSFORM
+            st.animation_type = unreal.RigControlAnimationType.ANIMATION_CONTROL
+            if shp is not None:
+                st.shape_name = _CR_SHAPES[shp["kind"]]
+                col = ctl.color(cs[0])
+                st.shape_color = unreal.LinearColor(col[0], col[1], col[2], 1.0)
+                name = cs[0]["name"] + "_ctrl"
+            else:
+                st.shape_visible = False                   # Maya にコントローラーが無いボーン: 動きを持つだけ
+                name = bn + "_fk"
+            while name in used:
+                name += "_"
+            used.add(name)
+            # 親 = 親のボーンのコントロール（ボーンと同じ親子にする）
+            pk = h.get_first_parent(k)
+            parent = ctrl_of.get(str(pk.name), unreal.RigElementKey()) if pk is not None else unreal.RigElementKey()
+            ck = hc.add_control(name, parent, st, unreal.RigControlValue(), False)
+            ctrl_of[bn] = ck
+            # オフセット = ボーンの初期のローカル（値が 0 のとき、コントロールはボーンと同じ場所）
+            loc = h.get_local_transform(k, True)
+            h.set_control_offset_transform(ck, loc, True)
+            h.set_control_offset_transform(ck, loc, False)
+            if shp is not None:
+                g = h.get_global_transform(k, True)
+                cen = g.inverse_transform_location(unreal.Vector(*shp["center"]))
+                xa = g.inverse_transform_direction(unreal.Vector(*shp["x"])).normal()
+                ya = g.inverse_transform_direction(unreal.Vector(*shp["y"])).normal()
+                hx, hy, hz = shp["half"]
+                sc = unreal.Vector(max(hx, 1e-3) / _CR_SHAPE_HALF, max(hy, 1e-3) / _CR_SHAPE_HALF,
+                                   max(hz, 0.5) / _CR_SHAPE_HALF if shp["kind"] == "box" else 1.0)
+                tf = unreal.Transform(cen, unreal.MathLibrary.make_rot_from_xy(xa, ya), sc)
+                h.set_control_shape_transform(ck, tf, True)
+                h.set_control_shape_transform(ck, tf, False)
+                n_done += len(cs)
+                n_shape += 1
+            pairs.append((bn, str(ck.name)))
+        if not n_shape:
+            continue
+        _cr_build_graph(bp, pairs)
+        unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+        unreal.EditorAssetLibrary.save_loaded_asset(bp)
+        core.log("Control Rig: %s（形のあるコントロール %d 個・ボーン %d 本）" % (bp.get_name(), n_shape, len(pairs)))
+        _bake_controls(bp, actor, comp)
+    return n_done
+
+
+def _bake_controls(bp, actor, comp):
+    """貼ったレベルシーケンスの中で、このスケルタルメッシュの動きを Control Rig にベイクする"""
+    es = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    seqs = []
+    for a in es.get_all_level_actors():
+        if isinstance(a, unreal.LevelSequenceActor) and a.get_sequence() is not None:
+            seqs.append(a.get_sequence())
+    for seq in seqs:
+        for b in seq.get_bindings():
+            if not any(isinstance(t, unreal.MovieSceneSkeletalAnimationTrack) for t in b.get_tracks()):
+                continue
+            # 同じアクターのバインディングか（親のバインディングの表示名 = アクターのラベル）
+            par = b.get_parent()
+            if str(b.get_display_name()) != actor.get_actor_label() and \
+                    (par is None or str(par.get_display_name()) != actor.get_actor_label()):
+                continue
+            try:
+                unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(seq)
+                world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+                ok = unreal.ControlRigSequencerLibrary.bake_to_control_rig(
+                    world, seq, bp.generated_class(), unreal.AnimSeqExportOption(), False, 0.001, b)
+                core.log("Control Rig にベイクしました（%s）" % seq.get_name() if ok else
+                         "Control Rig にベイクできません（Sequencer でスケルタルメッシュのトラックを右クリック → ベイク）")
+            except Exception as e:
+                core.log("Control Rig にベイクできません: %s" % e)
+            return
+    core.log("アニメーションが無いので、Control Rig はアセットだけ作りました（Sequencer で Control Rig トラックとして追加できます）")
 
 
 def apply_animation(data, o):
@@ -1283,34 +1806,169 @@ def usd_importer_enabled():
         return hasattr(unreal, "UsdStageImportOptions")
 
 
-def enable_usd_importer(ask=True):
-    """プロジェクトの .uproject に USD Importer を足す（元のファイルは .bak_stockpaste に残す）。戻り値: 書き換えたら True"""
+def _dialog(title, msg, kind):
+    return unreal.EditorDialog.show_message(title, msg, kind)
+
+
+def _enable_in_uproject():
+    """プロジェクトの .uproject で USD Importer（と Python）を有効にする（元のファイルは .bak_stockpaste に残す）。
+    戻り値: 書き換えたら True（もう有効と書いてあれば False）"""
     import json
     path = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
-    if ask:
-        r = unreal.EditorDialog.show_message(
-            "Stock Paste USD",
-            "このプロジェクトでは「USD Importer」プラグインが無効です。\n有効にしますか？（.uproject に追加します。エディタの再起動が必要です）",
-            unreal.AppMsgType.YES_NO)
-        if r != unreal.AppReturnType.YES:
-            return False
     with open(path, encoding="utf-8-sig") as f:
         data = json.load(f)
     plugins = data.setdefault("Plugins", [])
+    changed = False
     for name in ("USDImporter", "PythonScriptPlugin"):
         e = next((p for p in plugins if p.get("Name") == name), None)
         if e is None:
             plugins.append({"Name": name, "Enabled": True})
-        else:
+            changed = True
+        elif not e.get("Enabled"):
             e["Enabled"] = True
+            changed = True
+    if not changed:
+        return False
     bak = path + ".bak_stockpaste"
     if not os.path.exists(bak):
         import shutil
         shutil.copy2(path, bak)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent="\t", ensure_ascii=False)
-    unreal.EditorDialog.show_message("Stock Paste USD", "USD Importer を有効にしました。エディタを再起動してください。", unreal.AppMsgType.OK)
+    core.log("USD Importer を有効にしました（%s。元のファイルは .bak_stockpaste）" % path)
     return True
+
+
+def ensure_usd_importer(resume="window"):
+    """USD Importer が使えれば True。使えなければ、.uproject で有効にして（聞かない）、再起動するかだけ聞く。
+    プラグインはエディタの起動時にしか読み込めない（Python からその場で読み込む方法は無い。UE 5.7.4 で
+    PluginBlueprintLibrary を確認）ので、再起動は避けられない。再起動は restart_editor が自動で行う"""
+    if usd_importer_enabled():
+        return True
+    try:
+        _enable_in_uproject()
+    except Exception as e:
+        _dialog(
+            "Stock Paste USD",
+            "USD Importer を有効にできませんでした: %s\n「編集 > プラグイン」で「USD Importer」をオンにして、エディタを再起動してください。" % e,
+            unreal.AppMsgType.OK)
+        return False
+    r = _dialog(
+        "Stock Paste USD",
+        "Stock Paste USD に必要な「USD Importer」プラグインを、このプロジェクトで有効にしました。\n"
+        "使えるようになるのはエディタの再起動のあとです。今すぐ再起動しますか？\n\n"
+        "（保存していない変更は、先に保存するか確認します。開き直したら、続きの画面を自動で開きます）",
+        unreal.AppMsgType.YES_NO)
+    if r == unreal.AppReturnType.YES:
+        restart_editor(resume)
+    else:
+        core.log("USD Importer は次にエディタを開いたときから使えます")
+    return False
+
+
+def enable_usd_importer(ask=True):
+    """互換用（前の版のメニュー）"""
+    return ensure_usd_importer()
+
+
+def ready():
+    """core._host_ready から: ストック・ペーストの前に USD Importer を確かめる（無ければ有効にして再起動を勧める）"""
+    return ensure_usd_importer("window")
+
+
+_RESUME_FILE = "StockPasteUSD_restart.json"
+
+
+def _resume_path():
+    return os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()), _RESUME_FILE)
+
+
+def restart_editor(resume=None):
+    """保存の確認 → エディタを閉じる → 同じプロジェクトを開き直す。
+    閉じるのを待って開き直すのは、別に起動した PowerShell（画面なし）。エディタが 10 分以内に閉じなければ何もしない。
+    閉じるのをキャンセルしたら、目印のファイルを消して開き直さない"""
+    import json
+    import subprocess
+    import sys
+    if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages_with_dialog(True, True):
+        core.log("再起動をやめました（保存がキャンセルされました）")
+        return False
+    exe = sys.executable
+    if not os.path.basename(exe).lower().startswith("unrealeditor"):
+        exe = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.engine_dir()), "Binaries", "Win64", "UnrealEditor.exe")
+    proj = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
+    flag = _resume_path()
+    os.makedirs(os.path.dirname(flag), exist_ok=True)
+    with open(flag, "w", encoding="utf-8") as f:
+        json.dump({"resume": resume, "pid": os.getpid(), "time": time.time()}, f)
+    import base64
+    q = lambda s: "'" + str(s).replace("'", "''") + "'"
+    wait = ("$p = Get-Process -Id %d -ErrorAction SilentlyContinue; if ($p) { [void]$p.WaitForExit(600000) }; "
+            "if ((Test-Path -LiteralPath %s) -and -not (Get-Process -Id %d -ErrorAction SilentlyContinue)) "
+            "{ Start-Process -FilePath %s -ArgumentList ('\"' + %s + '\"') }") % (os.getpid(), q(flag), os.getpid(), q(exe), q(proj))
+    enc = base64.b64encode(wait.encode("utf-16-le")).decode("ascii")
+    # 待つ側は WMI（Win32_Process.Create）で起動する。エディタから普通に起動した子プロセスは、エディタが閉じるときに
+    # 一緒に終わる（2026-12-17 UE 5.7.4 で確認: 待つ PowerShell が残らず、開き直さなかった）
+    launch = ("Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="
+              "'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand %s'} | Out-Null") % enc
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", launch],
+                       creationflags=0x08000000, timeout=60)      # CREATE_NO_WINDOW
+    if r.returncode != 0:
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
+        _dialog("Stock Paste USD", "自動で再起動できませんでした。エディタを閉じて、もう一度開いてください。", unreal.AppMsgType.OK)
+        return False
+    # 閉じるのがキャンセルされた（60 秒たってもまだ動いている）ら、目印を消す → あとで閉じても開き直さない
+    t0 = time.time()
+    state = {}
+
+    def watch(dt):
+        if time.time() - t0 > 60:
+            try:
+                os.remove(flag)
+            except OSError:
+                pass
+            unreal.unregister_slate_post_tick_callback(state["h"])
+    state["h"] = unreal.register_slate_post_tick_callback(watch)
+    core.log("エディタを再起動します")
+    unreal.SystemLibrary.quit_editor()
+    return True
+
+
+def _resume_after_restart():
+    """restart_editor で開き直したとき: 目印を消し、続きの画面（ストックウィンドウ）を開く"""
+    import json
+    p = _resume_path()
+    if not os.path.isfile(p):
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+    if not usd_importer_enabled():
+        return
+    core.log("USD Importer を有効にして再起動しました")
+    if data.get("resume") != "window":
+        return
+    t0 = time.time()
+    state = {}
+
+    def later(dt):
+        if time.time() - t0 < 2.0:          # エディタの画面ができてから開く
+            return
+        unreal.unregister_slate_post_tick_callback(state["h"])
+        try:
+            show_window()
+        except Exception as e:
+            core.log("ストックウィンドウを開けません: %s" % e)
+    state["h"] = unreal.register_slate_post_tick_callback(later)
 
 
 # --------------------------------------------------------------------------------------
@@ -1321,10 +1979,11 @@ def startup():
         menus = unreal.ToolMenus.get()
         main = menus.find_menu("LevelEditor.MainMenu")
         sub = main.add_sub_menu("StockPasteUSD", "", "StockUSD", "Stock USD")
-        items = [("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()"),
+        items = [("ストックウィンドウ...", "import stock_paste_usd.host_unreal as h; h.show_window()"),
+                 ("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()"),
                  ("最新のストックをペースト", "import stock_paste_usd.core as c; c.paste_latest()")]
         if not usd_importer_enabled():
-            items.append(("USD Importer を有効にする（要再起動）", "import stock_paste_usd.host_unreal as h; h.enable_usd_importer(ask=False)"))
+            items.append(("USD Importer を有効にする（自動で再起動）", "import stock_paste_usd.host_unreal as h; h.ensure_usd_importer()"))
         for i, (lab, code) in enumerate(items):
             e = unreal.ToolMenuEntry(name="StockUSD_%d" % i, type=unreal.MultiBlockType.MENU_ENTRY)
             e.set_label(lab)
@@ -1334,3 +1993,7 @@ def startup():
     except Exception as e:
         unreal.log_warning("[StockPasteUSD] メニューを作れません: %s" % e)
     core.init(__import__(__name__, fromlist=["x"]))
+    try:
+        _resume_after_restart()
+    except Exception as e:
+        unreal.log_warning("[StockPasteUSD] 再起動のあとの処理に失敗: %s" % e)

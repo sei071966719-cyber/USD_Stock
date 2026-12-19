@@ -2,6 +2,7 @@
 """
 Blender アダプタ（Qt が無いので UI は Blender のサイドバー: 3D ビュー > N パネル > "Stock USD"）
 """
+import datetime
 import math
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import bpy
 
 from . import core, usdkit
+from .matlang import dict_std, schema as matlang
 
 NAME = "blender"
 MATERIAL_TARGETS = []
@@ -27,8 +29,23 @@ _PRINCIPLED = {
     "coat_weight": ["Coat Weight", "Clearcoat"], "coat_roughness": ["Coat Roughness", "Clearcoat Roughness"],
     "sheen_weight": ["Sheen Weight", "Sheen"], "sheen_roughness": ["Sheen Roughness"],
     "emission_color": ["Emission Color", "Emission"], "emission_weight": ["Emission Strength"],
+    # Blender 4.0 以降は色（3.x の Sheen Tint は数値なので、色のソケットのときだけ使う）
+    "coat_color": ["Coat Tint"], "sheen_color": ["Sheen Tint"],
 }
 _HALF = ("specular_weight",)       # Blender の Specular は 0.5 が標準（= weight 1.0）
+
+# 共通言語 v2 の追加パラメータ: Standard Surface の名前（matlang.dict_std）→ Principled BSDF の入力名。
+# 構造は Standard Surface と同じ（Radius は RGB、Scale は距離、Thin Film は nm）。
+# 出典: Blender のソース node_shader_bsdf_principled.cc（2026-12-16 確認, main）
+#   https://raw.githubusercontent.com/blender/blender/main/source/blender/nodes/shader/nodes/node_shader_bsdf_principled.cc
+#   "Subsurface Radius": "Scattering radius per color channel (RGB), multiplied with Scale"
+#   "Subsurface Scale": PROP_DISTANCE / "Thin Film Thickness": PROP_WAVELENGTH "Thickness of the film in nanometers"
+# Principled に無いもの: subsurface_color（Base Color を使う）・coat_anisotropy・transmission_depth/scatter/dispersion
+_PRINCIPLED_STD = {
+    "subsurface": "Subsurface Weight", "subsurface_radius": "Subsurface Radius", "subsurface_scale": "Subsurface Scale",
+    "subsurface_anisotropy": "Subsurface Anisotropy", "specular_anisotropy": "Anisotropic", "coat_IOR": "Coat IOR",
+    "thin_film_thickness": "Thin Film Thickness", "thin_film_IOR": "Thin Film IOR", "thin_walled": "Thin Wall",
+}
 
 
 # ボーンとウェイトを名前で結び付けるので、同じ名前のジョイント（Maya では許される）は別名にして読み込む
@@ -63,6 +80,70 @@ def set_time_range(start, end, tcps):
 
 _BEFORE_ACTIONS = set()
 
+
+def apply_controls(data, new, o):
+    """焼き込んだリグのコントローラー: Maya のカーブの形を、動かすボーンのカスタムシェイプにする。
+    ボーンを選んで回せば、焼き込んだキーをそのまま直せる（ボーンの動きは変えない）"""
+    from mathutils import Vector
+    from . import controls as ctl
+    roots = [bpy.data.objects.get(n) for n in new]
+    arms = []
+    for r in roots:
+        if r is None:
+            continue
+        for ob in [r] + list(r.children_recursive):
+            if ob.type == "ARMATURE" and ob not in arms:
+                arms.append(ob)
+    n_done = 0
+    for arm in arms:
+        rest = {b.name: tuple(arm.matrix_world @ b.head_local) for b in arm.data.bones}
+        m = ctl.space_map(data, rest)
+        if m is None:
+            core.log("コントローラー: ボーンの対応が取れません（%s）" % arm.name)
+            continue
+        f, err, npts = m
+        core.log("コントローラー: ストック → Blender の空間（ボーン %d 本で合わせた誤差 %.4g）" % (npts, err))
+        names = [b.name for b in arm.data.bones]
+        arm.show_in_front = True            # コントローラーがメッシュに隠れないように（リグの普通の見せ方）
+        # 1 本のボーンを複数のコントローラーが動かす（IK と FK の手首など）ときは、形を 1 つにまとめる
+        by_bone = {}
+        for c in data["controls"]:
+            bn = ctl.bone_for(c, names)
+            if bn is not None:
+                by_bone.setdefault(bn, []).append(c)
+        for bn, cs in by_bone.items():
+            c = cs[0]
+            pb = arm.pose.bones[bn]
+            inv = (arm.matrix_world @ arm.data.bones[bn].matrix_local).inverted()
+            cu = bpy.data.curves.new("SPU_ctrl_" + c["name"], "CURVE")
+            cu.dimensions = "3D"
+            src = []
+            for c_ in cs:
+                for crv in c_["curves"]:
+                    pts = [inv @ Vector(f(p)) for p in crv["poly"]]
+                    if crv.get("periodic") and len(pts) > 1 and (pts[0] - pts[-1]).length < 1e-6:
+                        pts = pts[:-1]
+                    sp = cu.splines.new("POLY")
+                    sp.points.add(len(pts) - 1)
+                    for i, q in enumerate(pts):
+                        sp.points[i].co = (q.x, q.y, q.z, 1.0)
+                    sp.use_cyclic_u = bool(crv.get("periodic"))
+                    src.append(c_.get("path") or c_["name"])
+            ob = bpy.data.objects.new("SPU_ctrl_" + c["name"], cu)      # シーンには置かない（カスタムシェイプ専用）
+            ob["spu_controls"] = src                                     # スプラインごとの元のコントローラー
+            pb.custom_shape = ob
+            pb.use_custom_shape_bone_size = False
+            try:
+                col = ctl.color(c)
+                pb.color.palette = "CUSTOM"
+                pb.color.custom.normal = col
+                pb.color.custom.select = tuple(min(1.0, v * 0.5 + 0.5) for v in col)
+                pb.color.custom.active = (1.0, 1.0, 1.0)
+            except Exception:
+                pass
+            n_done += len(cs)
+    return n_done
+
 # Blender の USD 読み込みはタイムコードをそのままフレーム番号にするので、fps が違えば読み込み前に時間を伸縮する
 TIME_IS_FRAME = True
 POINT_CACHE = "retarget"   # 頂点アニメーションは Blender のメッシュシーケンスキャッシュのまま、読む先を残るファイルに付け替える
@@ -71,6 +152,14 @@ POINT_CACHE = "retarget"   # 頂点アニメーションは Blender のメッシ
 def scene_fps():
     r = bpy.context.scene.render
     return float(r.fps) / float(r.fps_base or 1.0)
+
+
+def set_scene_fps(fps):
+    """シーンの fps を変える（23.976 などは fps と fps_base の組で表す）"""
+    r = bpy.context.scene.render
+    n = max(1, int(round(float(fps))))
+    r.fps = n
+    r.fps_base = n / float(fps)
 
 
 def up_and_mpu():
@@ -175,7 +264,29 @@ def _image_tex(node, sock_name):
     if cs:
         T["cs"] = cs
     T["ch"] = "a" if sock_name == "Alpha" else "rgb"
+    _read_mapping(node, T)
     return T
+
+
+def _read_mapping(node, T):
+    """画像ノードの Vector に Mapping（Point）がつながっていれば、UV 変換として読む。
+    共通言語の UV 変換は UsdTransform2d と同じ（拡大 → 回転（度・原点中心）→ 移動）で、Mapping（Point）の順と同じ"""
+    v = node.inputs.get("Vector")
+    if v is None or not v.is_linked:
+        return
+    mp = v.links[0].from_node
+    if mp.type != "MAPPING" or getattr(mp, "vector_type", "POINT") != "POINT":
+        return
+    sc, loc, rot = mp.inputs["Scale"].default_value, mp.inputs["Location"].default_value, mp.inputs["Rotation"].default_value
+    if abs(sc[0] - 1) > 1e-6 or abs(sc[1] - 1) > 1e-6:
+        T["scale"] = [float(sc[0]), float(sc[1])]
+    if abs(loc[0]) > 1e-6 or abs(loc[1]) > 1e-6:
+        T["offset"] = [float(loc[0]), float(loc[1])]
+    if abs(rot[2]) > 1e-6:
+        T["rot"] = math.degrees(float(rot[2]))
+    src = mp.inputs["Vector"]
+    if src.is_linked and src.links[0].from_node.type == "UVMAP" and src.links[0].from_node.uv_map:
+        T["uv"] = src.links[0].from_node.uv_map
 
 
 def _trace(sock, depth=0):
@@ -203,6 +314,311 @@ def _trace(sock, depth=0):
         if s.is_linked:
             return _trace(s, depth + 1)
     return None
+
+
+# --------------------------------------------------------------------------------------
+# ノード層（共通言語 v2 graph）: Blender のシェーダーノード → 語彙（_GraphBuilder の逆）
+#   語彙に無いノード（ノイズ・AO など）は spu:bake にして、ストック時に Cycles で焼く
+# --------------------------------------------------------------------------------------
+_MIX_MODE_R = {v: k for k, v in {"over": "MIX", "multiply": "MULTIPLY", "add": "ADD", "screen": "SCREEN",
+                                 "subtract": "SUBTRACT", "lighten": "LIGHTEN", "darken": "DARKEN",
+                                 "difference": "DIFFERENCE"}.items()}
+_MIX_IO = {"FLOAT": (2, 3, 0), "VECTOR": (4, 5, 1), "RGBA": (6, 7, 2)}
+_BIG = 1e9
+
+
+def _sock_value(s):
+    v = getattr(s, "default_value", 0.0)
+    try:
+        v = [float(x) for x in v][:3]
+        return v
+    except TypeError:
+        return float(v)
+
+
+def _matrix_of(n):
+    """COMBINE_XYZ ← DOT_PRODUCT ×3（同じ入力・定数のベクトル）= 3×3 の行列。(行列, 入力ソケット) か None"""
+    if n.type != "COMBXYZ" and n.bl_idname != "ShaderNodeCombineXYZ":
+        return None
+    rows, src = [], None
+    for i in range(3):
+        s = n.inputs[i]
+        if not s.is_linked:
+            return None
+        d = s.links[0].from_node
+        if d.bl_idname != "ShaderNodeVectorMath" or d.operation != "DOT_PRODUCT" or not d.inputs[0].is_linked \
+                or d.inputs[1].is_linked:
+            return None
+        if src is None:
+            src = d.inputs[0].links[0].from_socket
+        elif d.inputs[0].links[0].from_socket != src:
+            return None
+        rows.append([float(x) for x in d.inputs[1].default_value])
+    return rows, src
+
+
+def _space_of(M):
+    """lin_rec709 → その空間の行列なら空間の名前"""
+    for sp in ("acescg",):
+        to = [usdkit.convert_color([1.0 if i == j else 0.0 for i in range(3)], "lin_rec709", sp) for j in range(3)]
+        to = [[to[j][i] for j in range(3)] for i in range(3)]
+        if all(abs(to[i][j] - M[i][j]) < 1e-4 for i in range(3) for j in range(3)):
+            return sp
+    return None
+
+
+def _bl_graph(sock, depth=0):
+    """入力ソケット → 語彙の木（つながっていなければ値）"""
+    if not sock.is_linked:
+        return _sock_value(sock)
+    link = sock.links[0]
+    return _bl_out(link.from_node, link.from_socket, depth)
+
+
+def _bl_out(n, out, depth):
+    if depth > 24:
+        return {"type": "spu:bake", "source": "blender:深すぎる"}
+    g = lambda s: _bl_graph(s, depth + 1)  # noqa: E731
+    t = n.bl_idname
+    if t == "NodeReroute":
+        return g(n.inputs[0])
+    if t == "ShaderNodeTexImage":
+        T = _image_tex(n, out.name)
+        return {"type": "image", "tex": T} if T else 0.0
+    if t == "ShaderNodeRGB":
+        return {"type": "constant", "value": [float(x) for x in n.outputs[0].default_value][:3]}
+    if t == "ShaderNodeValue":
+        return {"type": "constant", "value": float(n.outputs[0].default_value)}
+    if t == "ShaderNodeInvert":
+        fac = n.inputs["Fac"]
+        if fac.is_linked or abs(fac.default_value - 1.0) > 1e-6:
+            return {"type": "mix", "fg": {"type": "invert", "in": g(n.inputs["Color"])}, "bg": g(n.inputs["Color"]),
+                    "mix": g(fac)}
+        return {"type": "invert", "in": g(n.inputs["Color"])}
+    if t in ("ShaderNodeSeparateColor", "ShaderNodeSeparateRGB", "ShaderNodeSeparateXYZ"):
+        i = list(n.outputs).index(out) if out in list(n.outputs) else 0
+        src = n.inputs[0]
+        if t == "ShaderNodeSeparateColor" and getattr(n, "mode", "RGB") != "RGB":
+            return {"type": "spu:bake", "source": "blender:SeparateColor(%s)" % n.mode}
+        if src.is_linked and src.links[0].from_node.bl_idname == "ShaderNodeTexCoord" \
+                and src.links[0].from_socket.name == "UV" and i < 2:
+            return {"type": "texcoord", "index": i}
+        return {"type": "extract", "in": g(src), "index": min(i, 2)}
+    if t in ("ShaderNodeCombineColor", "ShaderNodeCombineRGB", "ShaderNodeCombineXYZ"):
+        mm = _matrix_of(n) if t == "ShaderNodeCombineXYZ" else None
+        if mm:
+            M, src = mm
+            # HSV などを別の色空間で計算した形（_GraphBuilder の space）: 戻す行列 ← ノード ← 移す行列
+            inner = _bl_out(src.node, src, depth + 1)
+            if isinstance(inner, dict) and inner.get("type") == "_in_space":
+                return inner["node"]
+            return {"type": "spu:bake", "source": "blender:行列"}
+        if t == "ShaderNodeCombineColor" and getattr(n, "mode", "RGB") != "RGB":
+            return {"type": "spu:bake", "source": "blender:CombineColor(%s)" % n.mode}
+        return {"type": "combine3", "in1": g(n.inputs[0]), "in2": g(n.inputs[1]), "in3": g(n.inputs[2])}
+    if t == "ShaderNodeHueSaturation":
+        fac = n.inputs["Fac"]
+        if fac.is_linked or abs(fac.default_value - 1.0) > 1e-6 or any(n.inputs[k].is_linked for k in ("Hue", "Saturation", "Value")):
+            return {"type": "spu:bake", "source": "blender:HueSaturation"}
+        h = float(n.inputs["Hue"].default_value) - 0.5
+        node = {"type": "hsvadjust", "amount": [h, float(n.inputs["Saturation"].default_value),
+                                                 float(n.inputs["Value"].default_value)]}
+        c = n.inputs["Color"]
+        mm = _matrix_of(c.links[0].from_node) if c.is_linked else None
+        sp = _space_of(mm[0]) if mm else None
+        if sp:
+            node["in"] = _bl_graph_from(mm[1], depth + 1)
+            node["space"] = sp
+            return {"type": "_in_space", "node": node}
+        node["in"] = g(c)
+        return node
+    if t == "ShaderNodeRGBToBW":
+        return {"type": "luminance", "in": g(n.inputs[0])}
+    if t in ("ShaderNodeMix", "ShaderNodeMixRGB"):
+        if t == "ShaderNodeMix":
+            dt = n.data_type
+            if dt not in _MIX_IO or (dt == "VECTOR" and getattr(n, "factor_mode", "UNIFORM") != "UNIFORM"):
+                return {"type": "spu:bake", "source": "blender:Mix(%s)" % dt}
+            ia, ib, _ = _MIX_IO[dt]
+            fac, A, B = n.inputs[0], n.inputs[ia], n.inputs[ib]
+            mode = n.blend_type if dt == "RGBA" else "MIX"
+        else:
+            fac, A, B = n.inputs["Fac"], n.inputs["Color1"], n.inputs["Color2"]
+            mode = n.blend_type
+        if getattr(n, "clamp_result", False) or getattr(n, "use_clamp", False):
+            return {"type": "spu:bake", "source": "blender:Mix(clamp)"}
+        f = g(fac)
+        full = not isinstance(f, dict) and not isinstance(f, list) and abs(float(f) - 1.0) < 1e-6
+        if mode == "MIX":
+            return {"type": "mix", "fg": g(B), "bg": g(A), "mix": f}
+        if full and mode in ("MULTIPLY", "ADD", "SUBTRACT"):
+            return {"type": mode.lower(), "in1": g(A), "in2": g(B)}
+        lm = _MIX_MODE_R.get(mode)
+        if lm is None:
+            return {"type": "spu:bake", "source": "blender:Mix(%s)" % mode}
+        a = g(A)
+        layers = list(a["layers"]) if isinstance(a, dict) and a.get("type") == "spu:layer" else [{"in": a}]
+        layers.append({"in": g(B), "alpha": f, "mode": lm})
+        return {"type": "spu:layer", "layers": layers}
+    if t == "ShaderNodeMapRange":
+        if n.data_type not in ("FLOAT", "FLOAT_VECTOR") or n.interpolation_type not in ("LINEAR", "SMOOTHSTEP"):
+            return {"type": "spu:bake", "source": "blender:MapRange"}
+        vec = n.data_type == "FLOAT_VECTOR"
+        ins = {s.identifier: s for s in n.inputs}
+        k = (lambda name: ins[name + "_FLOAT3"]) if vec else (lambda name: ins[name])
+        src = ins["Vector"] if vec else ins["Value"]
+        if n.interpolation_type == "SMOOTHSTEP":
+            lo, hi = g(k("To_Min")), g(k("To_Max"))
+            if lo not in (0.0, [0.0, 0.0, 0.0]) or hi not in (1.0, [1.0, 1.0, 1.0]):
+                return {"type": "spu:bake", "source": "blender:MapRange(smoothstep)"}
+            return {"type": "smoothstep", "in": g(src), "low": g(k("From_Min")), "high": g(k("From_Max"))}
+        node = {"type": "remap", "in": g(src), "inlow": g(k("From_Min")), "inhigh": g(k("From_Max")),
+                "outlow": g(k("To_Min")), "outhigh": g(k("To_Max"))}
+        if n.clamp:
+            node = {"type": "clamp", "in": node, "low": node["outlow"], "high": node["outhigh"]}
+        return node
+    if t == "ShaderNodeVectorMath" and n.operation in ("MINIMUM", "MAXIMUM"):
+        a, b = g(n.inputs[0]), g(n.inputs[1])
+        if n.operation == "MAXIMUM":
+            return {"type": "clamp", "in": a, "low": b, "high": _BIG}
+        if isinstance(a, dict) and a.get("type") == "clamp" and a.get("high") == _BIG:
+            return {"type": "clamp", "in": a["in"], "low": a["low"], "high": b}
+        return {"type": "clamp", "in": a, "low": -_BIG, "high": b}
+    if t == "ShaderNodeMath":
+        op = n.operation
+        a, b = g(n.inputs[0]), g(n.inputs[1])
+        if getattr(n, "use_clamp", False):
+            return {"type": "spu:bake", "source": "blender:Math(clamp)"}
+        if op in ("MULTIPLY", "ADD", "SUBTRACT"):
+            return {"type": op.lower(), "in1": a, "in2": b}
+        if op == "GREATER_THAN":
+            return {"type": "ifgreater", "value1": a, "value2": b, "in1": 1.0, "in2": 0.0}
+        return {"type": "spu:bake", "source": "blender:Math(%s)" % op}
+    if t == "ShaderNodeValToRGB":
+        r = n.color_ramp
+        interp = {"LINEAR": "linear", "CONSTANT": "constant", "EASE": "smooth"}.get(r.interpolation)
+        if interp is None or r.color_mode != "RGB" or out.name != "Color":
+            return {"type": "spu:bake", "source": "blender:ColorRamp(%s)" % r.interpolation}
+        return {"type": "spu:ramp", "in": g(n.inputs["Fac"]), "interp": interp,
+                "keys": [[float(e.position), [float(c) for c in e.color][:3]] for e in r.elements]}
+    return {"type": "spu:bake", "source": "blender:%s" % t.replace("ShaderNode", "")}
+
+
+def _bl_graph_from(sock_out, depth):
+    """出力ソケットから（行列の内側の入力など）"""
+    return _bl_out(sock_out.node, sock_out, depth)
+
+
+def _bake_socket(mat, sock, name):
+    """sock につながっているもの（上流全体）を、そのマテリアルを使うオブジェクトの UV で Cycles で焼く（EXR、シーンリニア）。
+    シーンの状態（レンダーエンジン・選択・ノードのつなぎ）は元に戻す。焼けなければ None"""
+    ob = next((o for o in bpy.context.view_layer.objects if o.type == "MESH" and o.visible_get()
+               and any(s.material == mat for s in o.material_slots)), None)
+    if ob is None or not ob.data.uv_layers or not sock.is_linked:
+        return None
+    try:
+        import numpy as np
+        import OpenImageIO as oiio
+    except Exception:
+        return None
+    sc = bpy.context.scene
+    nt = mat.node_tree
+    res = 1024
+    keep = {"engine": sc.render.engine, "sel": [o for o in bpy.context.view_layer.objects if o.select_get()],
+            "act": bpy.context.view_layer.objects.active}
+    outn = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None) or \
+        next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if outn is None:
+        return None
+    old_surface = outn.inputs["Surface"].links[0].from_socket if outn.inputs["Surface"].is_linked else None
+    img = bpy.data.images.new("spu_bake_tmp", res, res, float_buffer=True)
+    img.colorspace_settings.name = "Linear Rec.709"
+    temp, actives = [], {}
+    try:
+        em = nt.nodes.new("ShaderNodeEmission")
+        temp.append((nt, em))
+        nt.links.new(sock.links[0].from_socket, em.inputs["Color"])
+        nt.links.new(em.outputs[0], outn.inputs["Surface"])
+        # Cycles はオブジェクトの全マテリアルに「アクティブな画像ノード」が要る
+        for s in ob.material_slots:
+            m = s.material
+            if m is None or not m.use_nodes or m in actives:
+                continue
+            tn = m.node_tree.nodes.new("ShaderNodeTexImage")
+            tn.image = img
+            actives[m] = m.node_tree.nodes.active
+            m.node_tree.nodes.active = tn
+            temp.append((m.node_tree, tn))
+        sc.render.engine = "CYCLES"
+        keep["samples"] = sc.cycles.samples
+        sc.cycles.samples = 4           # 発光だけを焼くので少なくてよい（アンチエイリアス分）
+        for o in keep["sel"]:
+            o.select_set(False)
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+        sc.render.bake.margin = 8
+        bpy.ops.object.bake(type="EMIT")
+        px = np.empty(res * res * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(res, res, 4)[::-1, :, :3].copy()
+        d = os.path.join(core.temp_dir(), "bake")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "%s_%d.exr" % (core.sanitize(name), int(time.time() * 1000) % 100000000))
+        o = oiio.ImageOutput.create(path)
+        o.open(path, oiio.ImageSpec(res, res, 3, oiio.FLOAT))
+        o.write_image(px)
+        o.close()
+        return {"file": path.replace("\\", "/"), "cs": "lin_rec709", "ch": "rgb", "baked": True}
+    except Exception as e:
+        core.log("焼けません %s: %s" % (name, e))
+        return None
+    finally:
+        for tree, n in temp:
+            try:
+                tree.nodes.remove(n)
+            except Exception:
+                pass
+        for m, a in actives.items():
+            try:
+                m.node_tree.nodes.active = a
+            except Exception:
+                pass
+        if old_surface is not None:
+            nt.links.new(old_surface, outn.inputs["Surface"])
+        if "samples" in keep:
+            sc.cycles.samples = keep["samples"]
+        sc.render.engine = keep["engine"]
+        ob.select_set(False)
+        for o in keep["sel"]:
+            try:
+                o.select_set(True)
+            except Exception:
+                pass
+        bpy.context.view_layer.objects.active = keep["act"]
+        bpy.data.images.remove(img)
+
+
+def _graph_for(mat, sock, key, is_color, P):
+    """パラメータ 1 つ分のノード層: P["node"] と、焼いた画像を P["tex"] に入れる"""
+    from .matlang import graph as G
+    try:
+        g = G.simplify(_bl_graph(sock))
+    except Exception as e:
+        core.log("ノードを読めません %s.%s: %s" % (mat.name, key, e))
+        return
+    if not G.is_node(g) or G.is_trivial(g):
+        return
+    P["node"] = g
+    T = _bake_socket(mat, sock, "%s_%s" % (mat.name, key))
+    if T:
+        if not is_color:
+            T["ch"] = "r"
+        P["tex"] = T
+        if G.has_untranslatable(g):
+            core.log("訳せないノード（%s）を焼きました: %s.%s" % (", ".join(sorted(set(
+                x.get("source", "") for x in G.walk(g) if x["type"] == "spu:bake"))), mat.name, key))
+    elif G.has_untranslatable(g):
+        core.notify("訳せないノードを焼けませんでした（ほかのツールでは近い値になります）: %s.%s" % (mat.name, key), error=True)
 
 
 # --------------------------------------------------------------------------------------
@@ -442,6 +858,38 @@ def extract_material(mat):
     return cm
 
 
+def _std_kind(std_name):
+    return next(matlang.KIND[v2] for v2, s, _ in dict_std.STD_EXTRA if s == std_name)
+
+
+def _extract_v2_extra(bsdf, cm):
+    mpu = up_and_mpu()[1]
+
+    def get(std_name):
+        s = bsdf.inputs.get(_PRINCIPLED_STD.get(std_name, ""))
+        if s is None:
+            return None
+        k = _std_kind(std_name)
+        v = s.default_value
+        if k == "c":
+            v = [float(v[0]), float(v[1]), float(v[2])]
+        elif k == "b":
+            v = bool(v)
+        else:
+            v = float(v)
+        T = _trace(s) if k != "b" else None
+        if T and k != "c" and T.get("ch") == "rgb":
+            T["ch"] = "r"
+        return v, T
+    out = dict_std.read_std(get, mpu)
+    # Blender の SSS の色は Base Color（Principled v2 に Subsurface Color は無い）
+    if float((out.get("subsurface_weight") or {}).get("value") or 0.0) > 0 or (out.get("subsurface_weight") or {}).get("tex"):
+        bc = cm.get("base_color")
+        if bc:
+            out["subsurface_color"] = dict(bc)
+    return out
+
+
 def _extract_standard(mat):
     if not mat.use_nodes or mat.node_tree is None:
         c = mat.diffuse_color
@@ -456,6 +904,8 @@ def _extract_standard(mat):
         if s is None:
             continue
         is_color = usdkit.KIND[key] == "c"
+        if is_color and s.type != "RGBA":
+            continue
         v = s.default_value
         P = {"value": [v[0], v[1], v[2]]} if is_color else {"value": float(v) * (2.0 if key in _HALF else 1.0)}
         T = _trace(s)
@@ -463,7 +913,20 @@ def _extract_standard(mat):
             if not is_color and T.get("ch") == "rgb":
                 T["ch"] = "r"
             P["tex"] = T
+        if T and _tagged_graph(s):
+            P["node"] = _tagged_graph(s)               # 組めずに焼いた画像を使っていたもの: 元の木を受け渡す
+            T["baked"] = True
+        elif s.is_linked:
+            _graph_for(mat, s, key, is_color, P)       # 加工つき: ノード層＋焼いた画像
         cm[key] = P
+    # 透過の色は Base Color（_fold_base の逆）
+    tw = cm.get("transmission_weight") or {}
+    if (tw.get("tex") or float(tw.get("value") or 0.0) > 0) and cm.get("base_color"):
+        cm["transmission_color"] = dict(cm["base_color"])
+    try:
+        cm.update(_extract_v2_extra(bsdf, cm))
+    except Exception as e:
+        core.log("共通言語 v2 の追加パラメータを読めません %s: %s" % (mat.name, e))
     s = bsdf.inputs.get("Normal")
     if s is not None and s.is_linked:
         n = s.links[0].from_node
@@ -1328,18 +1791,6 @@ def _set_world_keys(ob, l, mpu_scene, frames_fn=None):
             sc.frame_set(cur)
 
 
-def _key_prop(idb, attr, l, fn, owner=None):
-    """強さ（q のサンプル）のアニメーション → キー"""
-    if not l.get("q_samples"):
-        return
-    for t, q in l["q_samples"]:
-        try:
-            setattr(idb, attr, fn(q))
-            (owner or idb).keyframe_insert(attr if owner is None else attr, frame=t)
-        except Exception:
-            pass
-
-
 def _restore_light_tree(ld, nat):
     images = {}
     for F in nat.get("files") or []:
@@ -1422,7 +1873,6 @@ def create_lights(ls, o, new):
                     ld.energy = float(ld.energy) * lights.area_m2(l) / (m_ * m_)
                 _set_world_keys(ob, l, None)
                 if l.get("q_samples"):
-                    ex = 2.0 ** float(getattr(ld, "exposure", 0.0) or 0.0)
                     e0 = float(ld.energy)          # 版の違いを合わせた後の値
                     q0 = l["q"] or 1.0
                     for tt, q in l["q_samples"]:
@@ -1734,11 +2184,11 @@ def _write_track(path, o, objs):
     （sensor_fit・シフトを含めて Blender の画と同じになる）。値の単位は書き出したステージの単位に合わせる
     """
     from . import track
-    cams = [ob for ob in objs if ob.type == "CAMERA" and ob.data.type == "PERSP"]
+    cams = [ob for ob in objs if ob.type == "CAMERA" and ob.data.type in ("PERSP", "ORTHO")]
     locs = [ob for ob in objs if ob.type == "EMPTY" and not ob.children and ob.instance_type == "NONE"]
-    skipped = [ob.name for ob in objs if ob.type == "CAMERA" and ob.data.type != "PERSP"]
+    skipped = [ob.name for ob in objs if ob.type == "CAMERA" and ob.data.type not in ("PERSP", "ORTHO")]
     if skipped:
-        core.log("透視でないカメラは書きません: %s" % ", ".join(skipped[:5]))
+        core.log("透視・正投影でないカメラ（パノラマ）は書きません: %s" % ", ".join(skipped[:5]))
     if not cams and not locs:
         return 0
     sc = bpy.context.scene
@@ -1767,7 +2217,8 @@ def _write_track(path, o, objs):
             p = p.parent
         order = ob.rotation_mode if ob.rotation_mode in _EULERS else "XYZ"
         items[ob.name] = {"kind": "camera" if ob.type == "CAMERA" else "locator", "chain": chain, "order": order,
-                          "samples": [], "res": res, "pa": pa}
+                          "samples": [], "res": res, "pa": pa,
+                          "ortho": ob.type == "CAMERA" and ob.data.type == "ORTHO"}
     cur = sc.frame_current
     try:
         for f in frames:
@@ -1783,6 +2234,14 @@ def _write_track(path, o, objs):
                     cd = ob.data
                     smp["focal"], smp["hap"], smp["vap"], smp["hoff"], smp["voff"] = track.film_from_blender(
                         cd.lens, cd.sensor_width, cd.sensor_height, cd.sensor_fit, cd.shift_x, cd.shift_y, res, pa)
+                    if cd.type == "ORTHO":
+                        # 正投影: hap / vap = 見える範囲の幅・高さ（ワールドの mm）。ortho_scale は横と縦の大きいほう（AUTO）
+                        # または sensor_fit の向きの幅（Blender の単位）
+                        aspect = res[0] * pa / float(res[1] or 1)
+                        horiz = cd.sensor_fit == "HORIZONTAL" or (cd.sensor_fit == "AUTO" and aspect >= 1.0)
+                        w_m = cd.ortho_scale * mpu * (1.0 if horiz else aspect)
+                        smp["hap"], smp["vap"] = w_m * 1000.0, w_m / aspect * 1000.0
+                        smp["hoff"] = smp["voff"] = 0.0
                     smp["near"], smp["far"] = cd.clip_start * mpu, cd.clip_end * mpu
                 items[ob.name]["samples"].append(smp)
     finally:
@@ -1848,6 +2307,318 @@ def _load_image(T, data, cache):
     return img
 
 
+def _fold_base(bsdf, cm):
+    """Principled に無い base_weight と transmission_color を Base Color に畳み込む（どちらもテクスチャでないとき）。
+    OpenPBR の誘電体の下地 = mix(不透明な下地(base_weight × base_color), 透過(transmission_color), transmission_weight)
+    で、Blender は透過の色にも Base Color を使うため"""
+    s = bsdf.inputs["Base Color"]
+    if s.is_linked:
+        return
+    b = [float(x) for x in list(s.default_value)[:3]]
+    bw = (cm.get("base_weight") or {})
+    if bw.get("value") is not None and not bw.get("tex"):
+        b = [x * float(bw["value"]) for x in b]
+    tw = float((cm.get("transmission_weight") or {}).get("value") or 0.0)
+    tc = cm.get("transmission_color") or {}
+    if tw > 0 and tc.get("value") is not None and not tc.get("tex"):
+        b = [b[i] * (1.0 - tw) + float(tc["value"][i]) * tw for i in range(3)]
+    s.default_value = (max(0.0, b[0]), max(0.0, b[1]), max(0.0, b[2]), 1.0)
+
+
+def _build_v2_extra(bsdf, nt, cm, tex):
+    """_extract_v2_extra の逆。Principled に無いもの（SSS の色など）は近いものに寄せてログに残す"""
+    ex = matlang.extras(cm)
+    if not ex:
+        return
+    mpu = up_and_mpu()[1]
+    for std_name, v, T in dict_std.write_std(ex, mpu):
+        s = bsdf.inputs.get(_PRINCIPLED_STD.get(std_name, ""))
+        if s is None:
+            continue
+        k = _std_kind(std_name)
+        if v is not None:
+            try:
+                s.default_value = (tuple(float(x) for x in v[:3]) if k == "c" else bool(v) if k == "b" else float(v))
+            except Exception:
+                pass
+        if T and k == "f":
+            n = tex(T, True)
+            if n is not None:
+                nt.links.new(n.outputs["Alpha" if T.get("ch") == "a" else "Color"], s)
+    # SSS の色: Blender は Base Color を SSS の色にも使う → ウェイトで混ぜた色にする（どちらもテクスチャでないとき）
+    w = (ex.get("subsurface_weight") or {}).get("value")
+    sc = ex.get("subsurface_color") or {}
+    bc = cm.get("base_color") or {}
+    if w and float(w) > 0 and sc.get("value") is not None and not sc.get("tex"):
+        if bc.get("tex") or bsdf.inputs["Base Color"].is_linked:
+            core.log("SSS の色（%s）は Blender では Base Color のテクスチャを使います（近似）" % cm.get("name"))
+        else:
+            b = list(bsdf.inputs["Base Color"].default_value)[:3]
+            m = [b[i] * (1.0 - float(w)) + float(sc["value"][i]) * float(w) for i in range(3)]
+            bsdf.inputs["Base Color"].default_value = (max(0.0, m[0]), max(0.0, m[1]), max(0.0, m[2]), 1.0)
+    elif sc.get("tex") and w and not bsdf.inputs["Base Color"].is_linked:
+        n = tex(sc["tex"], False)
+        if n is not None:
+            nt.links.new(n.outputs["Color"], bsdf.inputs["Base Color"])
+    def _on(k):
+        v = (ex.get(k) or {}).get("value")
+        v = max(v) if isinstance(v, (list, tuple)) else v
+        return bool(v) and float(v) > 0
+    lost = [k for k in ("coat_roughness_anisotropy", "transmission_depth", "transmission_scatter",
+                        "transmission_dispersion_scale") if _on(k)]
+    if lost:
+        core.log("Principled BSDF に無いパラメータを使っていません（%s）: %s" % (cm.get("name"), ", ".join(lost)))
+
+
+# --------------------------------------------------------------------------------------
+# ノード層（共通言語 v2 graph）→ Blender のシェーダーノード
+#   語彙で組めないもの（spu:bake など）があれば組まず、焼いた画像（P["tex"]）のままにする
+# --------------------------------------------------------------------------------------
+_MIX_MODE = {"over": "MIX", "multiply": "MULTIPLY", "add": "ADD", "screen": "SCREEN", "subtract": "SUBTRACT",
+             "lighten": "LIGHTEN", "darken": "DARKEN", "difference": "DIFFERENCE"}
+# ColorRamp の補間。EASE は 3f² − 2f³（Blender の colorband。Maya の smooth と同じ式）
+_RAMP_INTERP_BL = {"linear": "LINEAR", "constant": "CONSTANT", "smooth": "EASE"}
+
+
+class _GraphBuilder:
+    def __init__(self, nt, tex, x=-900):
+        self.nt, self.tex, self.x = nt, tex, x
+        self.y = 600
+
+    def _new(self, kind):
+        n = self.nt.nodes.new(kind)
+        n.location = (self.x, self.y)
+        self.y -= 200
+        return n
+
+    def feed(self, dst, x):
+        """ノードの入力 dst に、ソケットか定数をつなぐ"""
+        if x is None:
+            return
+        if not isinstance(x, (int, float, list, tuple)):
+            self.nt.links.new(x, dst)
+            return
+        v = [float(c) for c in x] if isinstance(x, (list, tuple)) else [float(x)] * 3
+        dv = dst.default_value
+        try:
+            n = len(dv)
+        except TypeError:
+            dst.default_value = sum(v[:3]) / 3.0 if isinstance(x, (list, tuple)) else float(x)
+            return
+        dst.default_value = tuple(v[:3] + [1.0] * (n - 3))[:n] if n >= 3 else tuple(v[:n])
+
+    def _mix(self, mode, a, b, fac=1.0):
+        m = self._new("ShaderNodeMix")
+        m.data_type = "RGBA"
+        m.blend_type = mode
+        self.feed(m.inputs[0], fac)
+        self.feed(m.inputs[6], a)
+        self.feed(m.inputs[7], b)
+        return m.outputs[2]
+
+    def _matrix(self, x, M):
+        """色に 3×3 の行列を掛ける（Blender のシェーダーには行列のノードが無いので、内積 3 つで組む）"""
+        if isinstance(x, (int, float)):
+            x = [float(x)] * 3
+        if isinstance(x, (list, tuple)):
+            return [sum(M[i][j] * float(x[j]) for j in range(3)) for i in range(3)]
+        comb = self._new("ShaderNodeCombineXYZ")
+        for i in range(3):
+            dp = self._new("ShaderNodeVectorMath")
+            dp.operation = "DOT_PRODUCT"
+            self.nt.links.new(x, dp.inputs[0])
+            dp.inputs[1].default_value = tuple(M[i])
+            self.nt.links.new(dp.outputs["Value"], comb.inputs[i])
+        return comb.outputs[0]
+
+    def build(self, g):
+        """木 → ソケット（または定数）。組めないときは LookupError"""
+        from .matlang import graph as G
+        if not G.is_node(g):
+            return g
+        sp = g.get("space")
+        if sp and sp != "lin_rec709":
+            # 元の作業色空間で計算する: 入力をその空間へ移し、結果を戻す（入力は木の中の色、出力は lin_rec709）
+            to = [usdkit.convert_color([1.0 if i == j else 0.0 for i in range(3)], "lin_rec709", sp) for j in range(3)]
+            back = [usdkit.convert_color([1.0 if i == j else 0.0 for i in range(3)], sp, "lin_rec709") for j in range(3)]
+            to = [[to[j][i] for j in range(3)] for i in range(3)]       # 列 → 行
+            back = [[back[j][i] for j in range(3)] for i in range(3)]
+            inner = dict(g)
+            inner.pop("space")
+            k = "in" if "in" in inner else None
+            if k is None:
+                raise LookupError("space を付けられないノード %s" % g["type"])
+            inner[k] = self._matrix(self.build(inner[k]), to)
+            inner[k] = {"type": "_socket", "socket": inner[k]}
+            return self._matrix(self.build(inner), back)
+        if g["type"] == "_socket":
+            return g["socket"]
+        t = g["type"]
+        b = self.build
+        if t == "constant":
+            return g.get("value", 0.0)
+        if t == "image":
+            T = g["tex"]
+            ch = T.get("ch", "rgb")
+            n = self.tex(T, (T.get("cs") or "") == "raw")
+            if n is None:
+                raise LookupError("画像がありません")
+            s = n.outputs["Alpha"] if ch == "a" else n.outputs["Color"]
+            if ch in ("r", "g", "b"):
+                sep = self._new("ShaderNodeSeparateColor")
+                self.nt.links.new(n.outputs["Color"], sep.inputs[0])
+                s = sep.outputs["rgb".index(ch)]
+            if T.get("invert"):
+                inv = self._new("ShaderNodeInvert")
+                self.nt.links.new(s, inv.inputs["Color"])
+                s = inv.outputs["Color"]
+            return s
+        if t == "texcoord":
+            tc, sep = self._new("ShaderNodeTexCoord"), self._new("ShaderNodeSeparateXYZ")
+            self.nt.links.new(tc.outputs["UV"], sep.inputs[0])
+            return sep.outputs[int(g.get("index", 0))]
+        if t in ("multiply", "add", "subtract"):
+            return self._mix(t.upper(), b(g.get("in1", 0.0)), b(g.get("in2", 1.0 if t == "multiply" else 0.0)))
+        if t == "mix":
+            return self._mix("MIX", b(g.get("bg", 0.0)), b(g.get("fg", 0.0)), b(g.get("mix", 0.0)))
+        if t == "invert":
+            return self._mix("SUBTRACT", b(g.get("amount", 1.0)), b(g.get("in", 0.0)))
+        if t in ("clamp", "remap", "smoothstep"):
+            mr = self._new("ShaderNodeMapRange")
+            mr.data_type = "FLOAT_VECTOR"
+            mr.clamp = t != "remap"
+            if t == "smoothstep":
+                mr.interpolation_type = "SMOOTHSTEP"
+            ins = {s.identifier: s for s in mr.inputs}
+            lo, hi = ("low", "high") if t != "remap" else ("inlow", "inhigh")
+            self.feed(ins["Vector"], b(g.get("in", 0.0)))
+            self.feed(ins["From_Min_FLOAT3"], b(g.get(lo, 0.0)) if t != "clamp" else 0.0)
+            self.feed(ins["From_Max_FLOAT3"], b(g.get(hi, 1.0)) if t != "clamp" else 1.0)
+            if t == "clamp":
+                # clamp = 範囲 [low, high] をそのまま出す（From 0..1 → To 0..1 にして clamp で切る、では low/high が効かない）
+                mn, mx = self._new("ShaderNodeVectorMath"), self._new("ShaderNodeVectorMath")
+                mn.operation, mx.operation = "MAXIMUM", "MINIMUM"
+                self.feed(mn.inputs[0], b(g.get("in", 0.0)))
+                self.feed(mn.inputs[1], b(g.get("low", 0.0)))
+                self.nt.links.new(mn.outputs[0], mx.inputs[0])
+                self.feed(mx.inputs[1], b(g.get("high", 1.0)))
+                self.nt.nodes.remove(mr)
+                return mx.outputs[0]
+            self.feed(ins["To_Min_FLOAT3"], b(g.get("outlow", 0.0)) if t == "remap" else 0.0)
+            self.feed(ins["To_Max_FLOAT3"], b(g.get("outhigh", 1.0)) if t == "remap" else 1.0)
+            return mr.outputs["Vector"]
+        if t == "extract":
+            sep = self._new("ShaderNodeSeparateColor")
+            self.feed(sep.inputs[0], b(g.get("in", 0.0)))
+            return sep.outputs[min(int(g.get("index", 0)), 2)]
+        if t == "combine3":
+            c = self._new("ShaderNodeCombineColor")
+            for i, k in enumerate(("in1", "in2", "in3")):
+                self.feed(c.inputs[i], b(g.get(k, 0.0)))
+            return c.outputs[0]
+        if t == "luminance":
+            n = self._new("ShaderNodeRGBToBW")
+            self.feed(n.inputs[0], b(g.get("in", 0.0)))
+            return n.outputs[0]
+        if t == "hsvadjust":
+            # Hue/Saturation/Value: Hue 0.5 = そのまま（h + Hue − 0.5）、Saturation・Value は掛け算（S は 0..1 に切る）
+            # 出典: Blender source/blender/gpu/shaders/material/gpu_shader_material_hue_sat_val.glsl
+            n = self._new("ShaderNodeHueSaturation")
+            amt = g.get("amount") or [0.0, 1.0, 1.0]
+            n.inputs["Hue"].default_value = (0.5 + float(amt[0])) % 1.0     # 1 回転ずれても同じ色相
+            n.inputs["Saturation"].default_value = float(amt[1])
+            n.inputs["Value"].default_value = float(amt[2])
+            n.inputs["Fac"].default_value = 1.0
+            self.feed(n.inputs["Color"], b(g.get("in", 0.0)))
+            return n.outputs["Color"]
+        if t == "ifgreater":
+            gt = self._new("ShaderNodeMath")
+            gt.operation = "GREATER_THAN"
+            self.feed(gt.inputs[0], b(g.get("value1", 0.0)))
+            self.feed(gt.inputs[1], b(g.get("value2", 0.0)))
+            return self._mix("MIX", b(g.get("in2", 0.0)), b(g.get("in1", 0.0)), gt.outputs[0])
+        if t == "spu:ramp":
+            cr = self._new("ShaderNodeValToRGB")
+            ramp = cr.color_ramp
+            ramp.interpolation = _RAMP_INTERP_BL.get(g.get("interp"), "LINEAR")
+            keys = g.get("keys") or [[0.0, [0, 0, 0]]]
+            while len(ramp.elements) > 1:
+                ramp.elements.remove(ramp.elements[-1])
+            ramp.elements[0].position = float(keys[0][0])
+            for i, (p, c) in enumerate(keys):
+                e = ramp.elements[0] if i == 0 else ramp.elements.new(float(p))
+                c = [float(x) for x in c] if isinstance(c, (list, tuple)) else [float(c)] * 3
+                e.color = (c[0], c[1], c[2], 1.0)
+            self.feed(cr.inputs["Fac"], b(g.get("in", 0.0)))
+            return cr.outputs["Color"]
+        if t == "spu:layer":
+            out = [0.0, 0.0, 0.0]
+            for i, L in enumerate(g.get("layers") or []):
+                mode = _MIX_MODE.get(L.get("mode", "over"))
+                if mode is None:
+                    raise LookupError("重ね方 %s" % L.get("mode"))
+                if i == 0 and mode == "MIX" and L.get("alpha", 1.0) == 1.0:
+                    out = b(L.get("in", 0.0))       # 一番下の不透明な層は、そのまま下地にする
+                    continue
+                out = self._mix(mode, out, b(L.get("in", 0.0)), b(L.get("alpha", 1.0)))
+            return out
+        raise LookupError(t)
+
+
+_GRAPH_PROP = "spu_graph"       # 焼いた画像のノードに付ける「元のノード層」（JSON）
+
+
+def _tag_graph(sock, g):
+    """組めずに焼いた画像を使う入力: その画像ノードに元の木を付けておく（次のストックで受け渡す）"""
+    import json
+    if sock.is_linked and sock.links[0].from_node.type == "TEX_IMAGE":
+        sock.links[0].from_node[_GRAPH_PROP] = json.dumps(g, ensure_ascii=False)
+
+
+def _tagged_graph(sock):
+    import json
+    if sock.is_linked and sock.links[0].from_node.type == "TEX_IMAGE":
+        s = sock.links[0].from_node.get(_GRAPH_PROP)
+        try:
+            return json.loads(s) if s else None
+        except Exception:
+            return None
+    return None
+
+
+def _build_graphs(bsdf, nt, cm, tex):
+    """P["node"] のあるパラメータを、元の加工のノードで組み直す（組めたら焼いた画像の代わりに使う）"""
+    from .matlang import graph as G
+    for key, names in _PRINCIPLED.items():
+        P = cm.get(key) or {}
+        g = P.get("node")
+        if not G.is_node(g):
+            continue
+        s = next((bsdf.inputs.get(n) for n in names if bsdf.inputs.get(n) is not None), None)
+        if s is None:
+            continue
+        if G.has_untranslatable(g):
+            _tag_graph(s, g)
+            continue
+        before = set(nt.nodes)
+        try:
+            out = _GraphBuilder(nt, tex).build(g)
+        except Exception as e:
+            for n in set(nt.nodes) - before:
+                nt.nodes.remove(n)
+            core.log("ノード層を組めません（焼いた画像を使います）%s.%s: %s" % (cm.get("name"), key, e))
+            _tag_graph(s, g)
+            continue
+        old = [l.from_node for l in s.links]
+        _GraphBuilder(nt, tex).feed(s, out)
+        for n in old:        # 焼いた画像のノード（もうどこにもつながっていなければ）を片付ける
+            try:
+                if not any(o.is_linked for o in n.outputs):
+                    nt.nodes.remove(n)
+            except Exception:
+                pass
+
+
 def build_material(mat, cm, cache):
     mat.use_nodes = True
     nt = mat.node_tree
@@ -1858,6 +2629,8 @@ def build_material(mat, cm, cache):
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     y = [300]
 
+    maps = {}
+
     def tex(T, data):
         img = _load_image(T, data, cache)
         if img is None:
@@ -1866,6 +2639,22 @@ def build_material(mat, cm, cache):
         n.image = img
         n.location = (-700, y[0])
         y[0] -= 280
+        sc, of, rot = tuple(T.get("scale") or (1, 1)), tuple(T.get("offset") or (0, 0)), float(T.get("rot") or 0)
+        if sc != (1, 1) or of != (0, 0) or rot:
+            # UV 変換（UsdTransform2d と同じ順: 拡大 → 回転 → 移動）= Mapping（Point）
+            key = (sc, of, rot)
+            mp = maps.get(key)
+            if mp is None:
+                tc = nt.nodes.new("ShaderNodeTexCoord")
+                mp = nt.nodes.new("ShaderNodeMapping")
+                mp.vector_type = "POINT"
+                tc.location, mp.location = (-1250, n.location[1]), (-1000, n.location[1])
+                nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+                mp.inputs["Scale"].default_value = (float(sc[0]), float(sc[1]), 1.0)
+                mp.inputs["Location"].default_value = (float(of[0]), float(of[1]), 0.0)
+                mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot))
+                maps[key] = mp
+            nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
         return n
 
     for key, names in _PRINCIPLED.items():
@@ -1874,6 +2663,8 @@ def build_material(mat, cm, cache):
         if not P or s is None:
             continue
         is_color = usdkit.KIND[key] == "c"
+        if is_color and s.type != "RGBA":
+            continue
         v = P.get("value")
         if v is not None:
             try:
@@ -1908,10 +2699,20 @@ def build_material(mat, cm, cache):
             nt.links.new(sep.outputs[{"r": 0, "g": 1, "b": 2}[ch]], s)
         else:
             nt.links.new(n.outputs["Color"], s)
+    try:
+        _fold_base(bsdf, cm)
+        _build_v2_extra(bsdf, nt, cm, tex)
+    except Exception as e:
+        core.log("共通言語 v2 の追加パラメータを入れられません %s: %s" % (mat.name, e))
+    try:
+        _build_graphs(bsdf, nt, cm, tex)
+    except Exception as e:
+        core.log("ノード層を組めません %s: %s" % (mat.name, e))
     # 半透明: 不透明度テクスチャが無く、ベースカラーの画像にアルファがあれば、そのアルファを使う（髪・まつ毛など）
     op = cm.get("opacity") or {}
     alpha_from_base = False
-    if not op.get("tex"):
+    if not op.get("tex") and not ((cm.get("base_color") or {}).get("tex") or {}).get("baked"):
+        # （焼いた画像のアルファは不透明度ではない）
         bc_link = bsdf.inputs["Base Color"].links[0].from_node if bsdf.inputs["Base Color"].is_linked else None
         img = getattr(bc_link, "image", None) if bc_link is not None else None
         if img is not None and _has_alpha(img) and not bsdf.inputs["Alpha"].is_linked:
@@ -1946,7 +2747,10 @@ def build_material(mat, cm, cache):
                 nt.links.new(src, mix.inputs[1])
                 mix.inputs[2].default_value = (max(0.0, v[0]), max(0.0, v[1]), max(0.0, v[2]), 1.0)
                 nt.links.new(mix.outputs[0], es)
-    if (cm.get("emission_weight") or {}).get("value") and not (bsdf.inputs.get("Emission Strength") is None):
+    ew = cm.get("emission_weight") or {}
+    if not (bsdf.inputs.get("Emission Strength") is None) and ew.get("tex") and ew.get("value") is None:
+        # 強さがテクスチャだけ（値が無い）: 1.0（= 発光色そのまま）にしておく。
+        # v3.x は値があっても max(値, 1.0) にしていたため、0.5 などの弱い発光が 1.0 に変わっていた（v4 で修正）
         if ec.get("tex") or any(c > 0 for c in (ec.get("value") or [0])):
             bsdf.inputs["Emission Strength"].default_value = max(bsdf.inputs["Emission Strength"].default_value, 1.0)
     nrm, bmp = cm.get("normal"), cm.get("bump")
@@ -2006,11 +2810,6 @@ def _has_alpha(img):
     except OSError:
         pass
     return getattr(img, "depth", 24) in (32, 64, 128)
-
-
-def _is_packed(T):
-    """ORM のようなパックテクスチャかどうか（ファイル名からの推定）"""
-    return bool(re.search(r"(orm|arm|rma|packed|mask)", os.path.basename(T.get("file", "")).lower()))
 
 
 _DUP_SUFFIX = re.compile(r"\.\d{3,}$")
@@ -2232,11 +3031,22 @@ def _apply_usd_cameras(path, new):
         cd = obs[0].data
         if cd.animation_data and cd.animation_data.action:
             cd.animation_data.action = None
-        cd.type = "PERSP"
+        cd.type = "ORTHO" if C.get("ortho") else "PERSP"
         cd.sensor_fit = "HORIZONTAL"
         keys = ("focal", "hap", "vap", "hoff", "voff", "near", "far")
         s0 = C["samples"][0]
         anim = any(abs(s[k] - s0[k]) > 1e-9 * max(1.0, abs(s0[k])) for s in C["samples"][1:] for k in keys)
+        if C.get("ortho"):
+            # 正投影: hap = 見える幅（ワールドの mm）→ ortho_scale（横、Blender の単位）
+            bmpu = up_and_mpu()[1] or 1.0
+            for smp in (C["samples"] if anim else C["samples"][:1]):
+                cd.ortho_scale = smp["hap"] / 1000.0 / bmpu
+                cd.clip_start, cd.clip_end = max(1e-6, smp["near"]), max(smp["far"], smp["near"] * 1.001)
+                if anim:
+                    for dp in ("ortho_scale", "clip_start", "clip_end"):
+                        cd.keyframe_insert(dp, frame=smp["t"])
+            done += 1
+            continue
         for smp in (C["samples"] if anim else C["samples"][:1]):
             lens, sw, sh, sx, sy = track.blender_film(smp["focal"], smp["hap"], smp["vap"], smp["hoff"], smp["voff"],
                                                       C.get("res") or (1920, 1080), C.get("pa", 1.0))
@@ -2487,11 +3297,14 @@ def import_usd(path, mats, o):
             share_instances(new, o["instance_groups"])
         except Exception as e:
             core.log("同じ形のメッシュをインスタンスにできません（そのまま貼ります）: %s" % e)
-    _retarget_point_cache(path, o.get("stock"))
+    # 動き（Transform Cache）のキー化を、頂点アニメーションの読み先の付け替えより先にする。Blender は 1 回の読み込みで
+    # 1 つのキャッシュファイルを、頂点アニメーションとカメラなどの動きの両方に使うので、先に付け替えると一時ファイルの
+    # Transform Cache として見つからず、キーにならない（頂点アニメーションとカメラが同じストックにあるとき。2026-12-17 実測）
     try:
         _bake_transform_caches(path, new)
     except Exception as e:
         core.log("動きをキーにできません（Transform Cache のままです）: %s" % e)
+    _retarget_point_cache(path, o.get("stock"))
     try:
         _apply_usd_cameras(path, new)
     except Exception as e:
@@ -2575,8 +3388,12 @@ def apply_animation(data, o):
     for ob in objs:
         by_name.setdefault(base(ob.name), ob)
         by_name.setdefault(usdkit.nkey(base(ob.name)), ob)
-    fps = scene_fps()
     tcps = float(data.get("tcps") or 24.0)
+    mode = core._paste_fps_mode()          # 動きの fps がシーンと違うとき（core.DEFAULT_OPTS の paste_fps）
+    if mode == "scene" and abs(scene_fps() - tcps) > 1e-6:
+        set_scene_fps(tcps)
+        core.log("シーンの fps をストックに合わせました: %g fps" % tcps)
+    fps = tcps if mode == "frames" else scene_fps()
     frames = [t / tcps * fps for t in data["times"]]
     G = lambda m: Matrix(m).transposed()      # USD（行ベクトル）→ mathutils（列ベクトル）
     rep = {"joints": 0, "shapes": 0, "xforms": 0, "missing": []}
@@ -2801,7 +3618,8 @@ def _stock_items(self, context):
         icon = {"animation": "ARMATURE_DATA", "material": "MATERIAL"}.get(s.meta.get("kind"), "FILE_3D")
         if s.thumb:
             try:
-                icon = (pc[s.id] if s.id in pc else pc.load(s.id, s.thumb, "IMAGE")).icon_id
+                key = str(s.thumb_key)
+                icon = (pc[key] if key in pc else pc.load(key, s.thumb, "IMAGE")).icon_id
             except Exception:
                 pass
         items.append((s.id, "%s%s  [%s]" % (s.name, {"animation": "（動き）", "material": "（マテリアル）"}.get(s.meta.get("kind"), ""),
@@ -2810,16 +3628,10 @@ def _stock_items(self, context):
     return _stock_items._keep
 
 
-def _session_items(self, context):
-    items = [(s["id"], core.session_display(s), "") for s in core.list_sessions()]
-    _session_items._keep = items or [("NONE", "（起動中の他のアプリがありません）", "")]
-    return _session_items._keep
-
 
 class SPU_Props(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty(name="ストック名", description="空欄なら自動")
     stock: bpy.props.EnumProperty(name="ストック", items=_stock_items)
-    target: bpy.props.EnumProperty(name="送信先", items=_session_items)
     materials: bpy.props.BoolProperty(name="マテリアル", default=True)
     animation: bpy.props.BoolProperty(name="モーション", default=False)
     rig: bpy.props.BoolProperty(name="リグ", default=True, description="アーマチュア・ウェイト・シェイプキーも書き出す")
@@ -2830,8 +3642,74 @@ class SPU_Props(bpy.types.PropertyGroup):
                                             description="ストックでまとめた同じ形のメッシュを、メッシュデータを共有して貼る（オフ: それぞれ別のメッシュ）")
     native_materials: bpy.props.BoolProperty(name="元マテリアル", default=True,
                                              description="Blender で作ったストックを貼るときは、元のノードツリーと全設定をそのまま再現する")
+    # 設定（config）を直接読み書きする: Blender を開き直しても選んだ方式が残る
+    paste_fps: bpy.props.EnumProperty(
+        name="動きの fps",
+        description="ストックの動きの fps がシーンと違うときの貼り方",
+        items=[("time", "時間を合わせる", "秒を保つ（12 fps の 12 フレーム → 24 fps のシーンでは 24 フレーム）", 0),
+               ("scene", "シーンの fps をストックに", "シーンの fps をストックと同じにする（12 fps の 12 フレームのまま）", 1),
+               ("frames", "フレームをそのまま", "fps は変えずに同じフレーム数で貼る（再生の速さは変わる）", 2)],
+        get=lambda self: core.PASTE_FPS_MODES.index(core._paste_fps_mode()),
+        set=lambda self, v: core.set_opt("paste_fps", core.PASTE_FPS_MODES[v]))
     show_count: bpy.props.IntProperty(name="表示数", default=8, min=2, max=200)
     partial_stock: bpy.props.StringProperty()
+
+
+class SPU_OT_rename(bpy.types.Operator):
+    """選んでいるストックの名前を変える"""
+    bl_idname = "stock_usd.rename"
+    bl_label = "名前変更"
+    new_name: bpy.props.StringProperty(name="新しい名前")
+
+    def invoke(self, context, event):
+        s = core.get_stock(context.window_manager.stock_usd.stock)
+        if s is None:
+            core.notify("名前を変えるストックを選んでください", error=True)
+            return {"CANCELLED"}
+        self.new_name = s.name
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        s = core.get_stock(context.window_manager.stock_usd.stock)
+        if s and self.new_name.strip():
+            core.rename_stock(s, self.new_name.strip())
+            _redraw()
+        return {"FINISHED"}
+
+
+class SPU_OT_open_folder(bpy.types.Operator):
+    """選んでいるストックのフォルダ（選んでいなければストックの保存先）を開く"""
+    bl_idname = "stock_usd.open_folder"
+    bl_label = "フォルダ"
+
+    def execute(self, context):
+        s = core.get_stock(context.window_manager.stock_usd.stock)
+        bpy.ops.wm.path_open(filepath=s.path if s else core.stocks_dir())
+        return {"FINISHED"}
+
+
+class SPU_OT_change_root(bpy.types.Operator):
+    """ストックの保存先（全ツール共通）を変える"""
+    bl_idname = "stock_usd.change_root"
+    bl_label = "保存先..."
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+
+    def invoke(self, context, event):
+        self.directory = core.stock_root()
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        d = os.path.normpath(bpy.path.abspath(self.directory or ""))
+        if not self.directory or not os.path.isdir(d):
+            return {"CANCELLED"}
+        if core.usable_root(d) is None:
+            core.notify("このフォルダは日本語などの全角文字を含むため、Maya / 3ds Max の USD が読み書きできません。"
+                        "半角英数字だけのフォルダを選んでください: %s" % d, error=True)
+            return {"CANCELLED"}
+        core.set_stock_root(d)
+        _redraw()
+        return {"FINISHED"}
 
 
 class SPU_OT_stock(bpy.types.Operator):
@@ -2940,21 +3818,6 @@ class SPU_OT_partial_paste(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class SPU_OT_send(bpy.types.Operator):
-    bl_idname = "stock_usd.send"
-    bl_label = "送信"
-
-    def execute(self, context):
-        p = context.window_manager.stock_usd
-        s = core.get_stock(p.stock) or core.latest_stock()
-        if s and p.target not in ("", "NONE"):
-            core.send_stock(s, p.target, bool(p.namespace))
-            core.notify("送信しました")
-        else:
-            core.notify("送信先またはストックがありません", error=True)
-        return {"FINISHED"}
-
-
 class SPU_OT_select(bpy.types.Operator):
     bl_idname = "stock_usd.select"
     bl_label = "このストックを選ぶ"
@@ -2984,6 +3847,9 @@ class SPU_OT_delete(bpy.types.Operator):
 
 
 class SPU_PT_panel(bpy.types.Panel):
+    """Blender の作法に合わせた並び（参考: マットキャップの選択・アセットブラウザ・各エディタのサイドバー）:
+    サムネイルは template_icon_view（クリックでサムネイルの一覧が開く）、含めるものはアイコンのトグル、
+    めったに使わないもの（設定）は閉じたサブパネル"""
     bl_label = "Stock Paste USD"
     bl_idname = "SPU_PT_panel"
     bl_space_type = "VIEW_3D"
@@ -2992,49 +3858,78 @@ class SPU_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         p = context.window_manager.stock_usd
-        col = self.layout.column(align=True)
-        col.prop(p, "name", text="")
-        row = col.row(align=True)
-        row.prop(p, "materials")
-        row.prop(p, "animation")
-        row.prop(p, "rig")
-        col.operator("stock_usd.stock", icon="COPYDOWN")
-        col.operator("stock_usd.stock_animation", icon="ARMATURE_DATA")
-        self.layout.separator()
-        col = self.layout.column(align=True)
-        # ストックをサムネイル付きで並べて表示（クリックで選択）
+        lay = self.layout
+        # ストック: 名前・含めるもの・ボタン
+        row = lay.row(align=True)
+        row.prop(p, "name", text="", icon="FILE_NEW", placeholder="ストックの名前（空欄で自動）")
+        row = lay.row(align=True)
+        row.prop(p, "materials", text="", icon="MATERIAL", toggle=True)
+        row.prop(p, "animation", text="", icon="ANIM", toggle=True)
+        row.prop(p, "rig", text="", icon="ARMATURE_DATA", toggle=True)
+        row.separator()
+        sub = row.row(align=True)
+        sub.scale_x = 2.0
+        sub.operator("stock_usd.stock", text="ストック", icon="COPYDOWN")
+        row.operator("stock_usd.stock_animation", text="", icon="ACTION")
+        lay.separator()
+        # 一覧: 大きなサムネイル（クリックで全ストックのサムネイルの一覧）
         items = [it for it in _stock_items(p, context) if it[0] != "NONE"]
         if not items:
-            col.label(text="（ストックがありません）", icon="INFO")
-        grid = self.layout.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
-        for it in items[:p.show_count]:
-            box = grid.box()
-            if isinstance(it[3], int) and it[3]:
-                box.template_icon(icon_value=it[3], scale=5.0)
-            else:
-                box.label(text="", icon="FILE_3D")
-            op = box.operator("stock_usd.select", text=it[1].split("  [")[0][:18], depress=(p.stock == it[0]))
-            op.stock_id = it[0]
-        if len(items) > p.show_count:
-            self.layout.prop(p, "show_count", text="表示数（全 %d 件）" % len(items))
-        col = self.layout.column(align=True)
-        col.prop(p, "stock", text="")
-        col.prop(p, "include_hidden")       # 名前空間・元マテリアル・インスタンスは既定値のまま（ウィンドウに出さない）
-        row = col.row(align=True)
-        row.operator("stock_usd.paste", icon="PASTEDOWN").latest = False
-        row.operator("stock_usd.paste", text="最新をペースト").latest = True
-        col.operator("stock_usd.partial_paste", icon="RESTRICT_SELECT_OFF")
-        col.operator("stock_usd.delete", icon="TRASH")
-        self.layout.separator()
-        col = self.layout.column(align=True)
-        col.prop(p, "target", text="")
-        col.operator("stock_usd.send", icon="EXPORT")
+            lay.label(text="ストックがありません", icon="INFO")
+        else:
+            lay.template_icon_view(p, "stock", show_labels=True, scale=7.0, scale_popup=5.0)
+            s = core.get_stock(p.stock)
+            if s is not None:
+                col = lay.column(align=True)
+                col.label(text=s.name)
+                r = col.row()
+                r.enabled = False
+                r.label(text="%s  %s" % ((s.meta.get("source") or {}).get("label", s.app or ""),
+                                         datetime.datetime.fromtimestamp(s.created).strftime("%m/%d %H:%M")))
+        row = lay.row(align=True)
+        row.scale_y = 1.4
+        row.operator("stock_usd.paste", text="ペースト", icon="PASTEDOWN").latest = False
+        row.operator("stock_usd.partial_paste", text="", icon="RESTRICT_SELECT_OFF")
+        row.operator("stock_usd.paste", text="", icon="TIME").latest = True
         if _MSG["text"]:
-            self.layout.label(text=_MSG["text"], icon="ERROR" if _MSG["error"] else "INFO")
-        self.layout.label(text="保存先: %s" % core.stock_root())
+            lay.label(text=_MSG["text"], icon="ERROR" if _MSG["error"] else "INFO")
 
 
-_CLASSES = (SPU_PrimItem, SPU_Props, SPU_UL_prims, SPU_OT_partial_paste, SPU_OT_stock, SPU_OT_stock_animation, SPU_OT_paste, SPU_OT_send, SPU_OT_select, SPU_OT_delete, SPU_PT_panel)
+class SPU_PT_manage(bpy.types.Panel):
+    bl_label = "管理と設定"
+    bl_idname = "SPU_PT_manage"
+    bl_parent_id = "SPU_PT_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Stock USD"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        p = context.window_manager.stock_usd
+        lay = self.layout
+        row = lay.row(align=True)
+        row.operator("stock_usd.rename", text="名前変更", icon="GREASEPENCIL")
+        row.operator("stock_usd.open_folder", text="", icon="FILE_FOLDER")
+        row.operator("stock_usd.delete", text="", icon="TRASH")
+        lay.use_property_split = True
+        lay.use_property_decorate = False
+        col = lay.column(heading="貼り付け")
+        col.prop(p, "include_hidden", text="非表示のものも読む")
+        col.prop(p, "paste_instances", text="同じ形はインスタンス")
+        col.prop(p, "native_materials", text="元のマテリアル")
+        col.prop(p, "namespace", text="名前の先頭にストック名")
+        col.prop(p, "paste_fps", text="動きの fps")
+        lay.use_property_split = False
+        row = lay.row(align=True)
+        row.operator("stock_usd.change_root", text="保存先を変更...", icon="FILEBROWSER")
+        r = lay.row()
+        r.enabled = False
+        r.label(text=core.stock_location())
+
+
+_CLASSES = (SPU_PrimItem, SPU_Props, SPU_UL_prims, SPU_OT_partial_paste, SPU_OT_stock, SPU_OT_stock_animation, SPU_OT_paste,
+            SPU_OT_select, SPU_OT_delete, SPU_OT_rename, SPU_OT_open_folder, SPU_OT_change_root, SPU_PT_panel,
+            SPU_PT_manage)
 
 
 def register():
@@ -3048,7 +3943,6 @@ def register():
 
 def unregister():
     core.stop_polling()
-    core.remove_heartbeat()
     if _PREVIEWS["pcoll"] is not None:
         try:
             import bpy.utils.previews

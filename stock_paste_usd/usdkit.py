@@ -10,7 +10,6 @@ USD まわりの共通処理（どの DCC からも同じコードを使う）
 """
 from __future__ import annotations
 
-import copy
 import glob
 import hashlib
 import itertools
@@ -40,9 +39,18 @@ PARAMS = [
     ("emission_weight", "f", 0.0), ("emission_color", "c", (1.0, 1.0, 1.0)),
     ("opacity", "f", 1.0),
 ]
+V1_PARAMS = PARAMS
+# 種類の表は v1 と v2（共通言語 v2 = matlang.schema）の両方の名前で引ける（同じ名前は同じ種類）。
+# ストック（USD の stockPaste:material）に書くのは v2。v1 のホストには core が schema.for_host() で v1 の写しを渡す
+from .matlang import schema as matlang  # noqa: E402
+
 KIND = {n: k for n, k, _ in PARAMS}
+KIND.update(matlang.KIND)
 DEFAULT = {n: d for n, _, d in PARAMS}
-COLOR_PARAMS = [n for n, k, _ in PARAMS if k == "c"]
+for _n, _d in matlang.DEFAULT.items():
+    DEFAULT.setdefault(_n, _d)
+COLOR_PARAMS = [n for n, k, _ in PARAMS if k == "c"] + [n for n in matlang.COLOR_PARAMS
+                                                        if n not in [p[0] for p in PARAMS]]
 
 # UsdPreviewSurface への対応（どの DCC でも読める最低限の共通表現）
 PREVIEW_MAP = {
@@ -270,20 +278,36 @@ def convert_color(rgb, src, dst):
     return [m[i][0] * r + m[i][1] * g + m[i][2] * b for i in range(3)]
 
 
+# 3 要素だが「色」ではないもの（チャンネルごとの距離の倍率）。作業色空間の行列変換をかけると意味が壊れる
+# （(1, 0.35, 0.2) が ACEScg→709 で (1.47, 0.27, 0.16) になる。2026-12-16 Maya の動物園で確認）
+NON_COLOR_TRIPLES = ("subsurface_radius_scale",)
+
+
 def _convert_material_colors(cm, src, dst):
     if src == dst:
         return
     for k in COLOR_PARAMS:
+        if k in NON_COLOR_TRIPLES:
+            continue
         p = cm.get(k)
         if p and p.get("value") is not None:
             p["value"] = convert_color(p["value"], src, dst)
+        if p and isinstance(p.get("node"), dict):
+            # ノード層の色の定数（ランプのキーなど）も同じ作業色空間で書かれている
+            from .matlang import graph as _graph
+            _graph.convert_colors(p["node"], lambda c: convert_color(c, src, dst))
 
 
 def iter_textures(cm):
     """マテリアル内の全テクスチャ記述 (dict) と「色かどうか」を返す"""
+    from .matlang import graph as _graph
     for k, v in cm.items():
         if isinstance(v, dict) and isinstance(v.get("tex"), dict):
             yield v["tex"], (KIND.get(k) == "c")
+        if isinstance(v, dict) and _graph.is_node(v.get("node")):
+            # ノード層の画像（同じ dict を返すので、パスの付け替えもそのまま効く）
+            for T in _graph.iter_images(v["node"]):
+                yield T, (KIND.get(k) == "c" and T.get("ch", "rgb") == "rgb")
 
 
 def iter_native_files(cm):
@@ -321,41 +345,50 @@ def first_tile(path):
     return f[0] if f else path.replace("<UDIM>", "1001").replace("<udim>", "1001")
 
 
+def _file_sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def bundle_texture(src, cache_root, stock_dir, used_dirs):
     """
-    テクスチャを <保存先>/texcache/<元フォルダのハッシュ>/ に置き、ストックからの相対パスを返す。
-    同じドライブならハードリンク（コピーなし・一瞬）、だめならコピー。既にあれば何もしない。
+    テクスチャを <保存先>/texcache/<中身のハッシュ>/ に置き、ストックからの相対パスを返す。
+    フォルダ名は画像の中身（UDIM はタイル全部の名前と中身）から決めるので、元の画像をあとで描き直しても、
+    前に作ったストックのキャッシュは変わらない（一度できたキャッシュのファイルは書き換えない）。
+    元の画像とは別のコピーにする（ハードリンクだと、元の画像をその場で上書きする保存でストックも変わる。
+    2026-12-17 外部レビュー No.1 で再現）。
+    コピーできなかったときは、元の場所をそのまま返す（キャッシュに無いファイルを指さない。No.6）
     """
     src = os.path.normpath(src)
     files = udim_files(src)
     if not files:
         return src.replace("\\", "/")
-    h = hashlib.sha1(os.path.normcase(os.path.dirname(src)).encode("utf-8")).hexdigest()[:10]
-    dst_dir = os.path.join(cache_root, h)
-    os.makedirs(dst_dir, exist_ok=True)
     try:
-        os.utime(dst_dir, None)     # 使用中の印（core._gc_texcache は最近更新されたキャッシュを消さない）
-    except OSError:
-        pass
-    for f in files:
-        dst = os.path.join(dst_dir, os.path.basename(f))
+        sums = [(os.path.basename(f), _file_sha1(f)) for f in files]
+        h = hashlib.sha1("\n".join("%s %s" % s for s in sums).encode("utf-8")).hexdigest()[:16]
+        dst_dir = os.path.join(cache_root, h)
+        os.makedirs(dst_dir, exist_ok=True)
         try:
-            s = os.stat(f)
-            if os.path.isfile(dst):
-                d = os.stat(dst)
-                if d.st_size == s.st_size and int(d.st_mtime) == int(s.st_mtime):
-                    continue
-            # 一時名で作ってから置き換える（失敗しても、ほかのストックが使っている今のファイルは消えない）
+            os.utime(dst_dir, None)     # 使用中の印（core._gc_texcache は最近更新されたキャッシュを消さない）
+        except OSError:
+            pass
+        for f, (name, _) in zip(files, sums):
+            dst = os.path.join(dst_dir, name)
+            if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(f):
+                continue                # 同じフォルダ・同じ名前 = 同じ中身（下の一時名 → 置き換えで、途中のファイルは残らない）
             tmp = "%s.%d.tmp" % (dst, os.getpid())
             if os.path.exists(tmp):
                 os.remove(tmp)
-            try:
-                os.link(f, tmp)
-            except OSError:
-                shutil.copy2(f, tmp)
+            shutil.copy2(f, tmp)
             os.replace(tmp, dst)
-        except OSError:
-            pass
+            if not os.path.isfile(dst):
+                raise OSError("コピーしたファイルがありません: %s" % dst)
+    except OSError as e:
+        print("[StockPasteUSD] テクスチャをストックに入れられません（元の場所を使います）%s: %s" % (src, e))
+        return src.replace("\\", "/")
     used_dirs.add(h)
     rel = os.path.relpath(os.path.join(dst_dir, os.path.basename(src)), stock_dir)
     return rel.replace("\\", "/")
@@ -365,8 +398,16 @@ def bundle_texture(src, cache_root, stock_dir, used_dirs):
 # マテリアル: USD への書き込み
 # --------------------------------------------------------------------------------------
 def author_material(stage, prim, cm):
-    """Material prim の中身を、共通マテリアルから作った UsdPreviewSurface ネットワークで置き換える"""
+    """Material prim の中身を、共通マテリアルから作った UsdPreviewSurface ネットワークで置き換える。
+    cm は v1 / v2 どちらでもよい。USD には
+      outputs:surface        … UsdPreviewSurface（v1 の写しから。どこでも読める最低限）
+      outputs:mtlx:surface   … ND_open_pbr_surface_surfaceshader（v2 の全パラメータ）
+      stockPaste:material    … v2 の JSON（①意味層＋③母語層。自分のツール同士はこれを最優先で読む）
+    を書く（RELEASE_PLAN §2.2）"""
     from pxr import Sdf, UsdShade, Gf
+
+    cm2 = matlang.upgrade(cm)
+    cm = matlang.to_v1(cm2)          # UsdPreviewSurface は v1 の写しから組む（v3.x と同じ結果になるように）
 
     for c in list(prim.GetAllChildren()):
         stage.RemovePrim(c.GetPath())
@@ -488,10 +529,10 @@ def author_material(stage, prim, cm):
         mat.CreateDisplacementOutput().ConnectToSource(surf.ConnectableAPI(), "displacement")
 
     try:
-        _author_mtlx(stage, prim, cm)
+        _author_mtlx(stage, prim, cm2)
     except Exception as e:
         print("[StockPasteUSD] MaterialX を書けません %s: %s" % (prim.GetName(), e))
-    prim.CreateAttribute(MAT_ATTR, T_.String, True).Set(json.dumps(cm, ensure_ascii=False))
+    prim.CreateAttribute(MAT_ATTR, T_.String, True).Set(json.dumps(cm2, ensure_ascii=False))
 
 
 # OpenPBR（MaterialX）への対応。UsdPreviewSurface に無いパラメーター（コート・シーン・スペキュラーの強さ・透過など）も
@@ -510,8 +551,9 @@ MTLX_CS = {"srgb_texture": "srgb_texture", "lin_rec709": "lin_rec709", "acescg":
 
 
 def _author_mtlx(stage, prim, cm):
-    """Material に OpenPBR（MaterialX）のネットワークを足す（render context "mtlx"）。
-    emission_luminance は MaterialX の実装どおり emission_color にそのまま掛かる倍率として書く（= 共通マテリアルの emission_weight）"""
+    """Material に OpenPBR（MaterialX）のネットワークを足す（render context "mtlx"）。cm は共通言語 v2（v1 でも可）。
+    emission_luminance は MaterialX の実装どおり emission_color にそのまま掛かる倍率（単位なし）として書く。
+    長さ（subsurface_radius / transmission_depth）は共通言語の cm のまま書く（OpenPBR 1.1.2 の既定単位）"""
     from pxr import Sdf, UsdShade, Gf
 
     T_ = Sdf.ValueTypeNames
@@ -597,25 +639,42 @@ def _author_mtlx(stage, prim, cm):
             src = iv
         return src
 
-    for key, iname in MTLX_MAP.items():
+    cm = matlang.upgrade(cm)
+    # 意味層のパラメータは OpenPBR と同じ名前なので、そのまま入力にする
+    for key in matlang.NAMES:
         P = cm.get(key)
-        if not P:
+        if not isinstance(P, dict) or key == "emission_luminance":
             continue
-        is_color = KIND.get(key) == "c"
-        inp = surf.CreateInput(iname, T_.Color3f if is_color else T_.Float)
+        kind = matlang.KIND[key]
         v = P.get("value")
+        if kind == "b":
+            if v is not None:
+                surf.CreateInput(key, T_.Bool).Set(bool(v))
+            continue
+        is_color = kind == "c"
+        inp = surf.CreateInput(key, T_.Color3f if is_color else T_.Float)
         if v is not None:
             inp.Set(Gf.Vec3f(*[max(0.0, float(x)) for x in v[:3]]) if is_color else float(v))
+        if isinstance(P.get("node"), dict):
+            # ノード層: MaterialX の標準ノードの nodegraph として書く（書けないものは焼いた画像）
+            try:
+                if _author_mtlx_graph(stage, base, key, P["node"], is_color, image, inp):
+                    continue
+            except Exception:
+                pass
         if P.get("tex"):
             src = image(P["tex"], "color3") if is_color else scalar(P["tex"])
             inp.ConnectToSource(src.ConnectableAPI(), "out")
-    ew = cm.get("emission_weight") or {}
-    if ew.get("value") is not None or ew.get("tex"):
+    # 発光: v3.x と同じく「単位なし（1.0 = 1000 nits）」で書く。MaterialX 1.39 の open_pbr_surface の実装は
+    # emission_luminance を emission_color にそのまま掛けるだけで、nits の正規化はレンダラー側（Arnold: nits_per_unit）。
+    # nits のまま書くと Karma / usdview などで 1000 倍に光るので、各レンダラーでの実測（P3）までは v3.x の挙動を保つ
+    el = cm.get("emission_luminance") or {}
+    if el.get("value") is not None or el.get("tex"):
         inp = surf.CreateInput("emission_luminance", T_.Float)
-        inp.Set(float(ew.get("value") or 0.0))
-        if ew.get("tex"):
-            inp.ConnectToSource(scalar(ew["tex"]).ConnectableAPI(), "out")
-    n = cm.get("normal")
+        inp.Set(matlang.units.luminance_to_weight(el.get("value") or 0.0))
+        if el.get("tex"):
+            inp.ConnectToSource(scalar(el["tex"]).ConnectableAPI(), "out")
+    n = cm.get("geometry_normal")
     if n and n.get("tex"):
         im = image(dict(n["tex"], cs="raw"), "vector3")
         src = im
@@ -637,6 +696,244 @@ def _author_mtlx(stage, prim, cm):
         surf.CreateInput("geometry_normal", T_.Float3).ConnectToSource(nm.ConnectableAPI(), "out")
     surf.CreateOutput("out", T_.Token)
     mat.CreateSurfaceOutput("mtlx").ConnectToSource(surf.ConnectableAPI(), "out")
+
+
+def _mtlx_graph_ok(g):
+    """MaterialX の標準ノードだけで書ける木か（spu:bake・作業色空間の違うノードは書かない）"""
+    from .matlang import graph as G
+    for x in G.walk(g):
+        if x["type"] == "spu:bake" or (x.get("space") or "lin_rec709") != "lin_rec709":
+            return False
+        if x["type"] == "spu:layer" and any(L.get("mode", "over") not in G.LAYER_MODES for L in x.get("layers") or []):
+            return False
+    return True
+
+
+def _author_mtlx_graph(stage, base, key, g, is_color, image, inp):
+    """P["node"] を UsdShade.NodeGraph（mx_graph_<key>）に MaterialX の標準ノードで書いて inp につなぐ。
+    中は全部 color3 で計算し、スカラーの入力には最後に R を取り出す。書けなければ False（呼び出し側は焼いた画像）。
+    ノードの意味は MaterialX 1.39 の標準ライブラリ（https://materialx.org/assets/MaterialX.Specification.html）"""
+    from pxr import Gf, Sdf, UsdShade
+    from .matlang import graph as G
+    if not _mtlx_graph_ok(g):
+        return False
+    T_ = Sdf.ValueTypeNames
+    ng = UsdShade.NodeGraph.Define(stage, base.AppendChild("mx_graph_" + key))
+    gp = ng.GetPath()
+    n_ = [0]
+    C3 = T_.Color3f
+
+    def node(nid, out_type=C3):
+        n_[0] += 1
+        sh = UsdShade.Shader.Define(stage, gp.AppendChild("n%d" % n_[0]))
+        sh.CreateIdAttr(nid)
+        sh.CreateOutput("out", out_type)
+        return sh
+
+    def c3(v):
+        v = [float(x) for x in v][:3] if isinstance(v, (list, tuple)) else [float(v)] * 3
+        return Gf.Vec3f(*v)
+
+    def put(sh, name, x, typ=C3):
+        """入力 name に、ノード（Shader）か定数を入れる"""
+        i = sh.CreateInput(name, typ)
+        if isinstance(x, UsdShade.Shader):
+            if typ == T_.Float and x.GetOutput("out").GetTypeName() != T_.Float:
+                x = first(x)
+            elif typ == C3 and x.GetOutput("out").GetTypeName() == T_.Float:
+                cv = node("ND_convert_float_color3")
+                cv.CreateInput("in", T_.Float).ConnectToSource(x.ConnectableAPI(), "out")
+                x = cv
+            i.ConnectToSource(x.ConnectableAPI(), "out")
+        elif typ == T_.Float:
+            i.Set(float(x[0] if isinstance(x, (list, tuple)) else x))
+        else:
+            i.Set(c3(x))
+
+    def first(x):
+        ex = node("ND_extract_color3", T_.Float)
+        ex.CreateInput("in", C3).ConnectToSource(x.ConnectableAPI(), "out")
+        ex.CreateInput("index", T_.Int).Set(0)
+        return ex
+
+    def b(x):
+        if not G.is_node(x):
+            return x if x is not None else 0.0
+        t = x["type"]
+        if t == "constant":
+            return x.get("value", 0.0)
+        if t == "image":
+            T = x["tex"]
+            ch = T.get("ch") or "rgb"
+            if ch == "rgb":
+                im = image(T, "color3")
+                src = im
+                if T.get("invert"):
+                    s = node("ND_subtract_color3")
+                    put(s, "in1", 1.0)
+                    s.CreateInput("in2", C3).ConnectToSource(im.ConnectableAPI(), "out")
+                    src = s
+                return src
+            im = image(dict(T, cs=T.get("cs") or "raw"), "vector4")
+            ex = node("ND_extract_vector4", T_.Float)
+            ex.CreateInput("in", T_.Float4).ConnectToSource(im.ConnectableAPI(), "out")
+            ex.CreateInput("index", T_.Int).Set({"r": 0, "g": 1, "b": 2, "a": 3}.get(ch, 0))
+            src = ex
+            if T.get("invert"):
+                s = node("ND_subtract_float", T_.Float)
+                s.CreateInput("in1", T_.Float).Set(1.0)
+                s.CreateInput("in2", T_.Float).ConnectToSource(ex.ConnectableAPI(), "out")
+                src = s
+            return src
+        if t == "texcoord":
+            tc = node("ND_texcoord_vector2", T_.Float2)
+            ex = node("ND_extract_vector2", T_.Float)
+            ex.CreateInput("in", T_.Float2).ConnectToSource(tc.ConnectableAPI(), "out")
+            ex.CreateInput("index", T_.Int).Set(int(x.get("index", 0)))
+            return ex
+        if t in ("multiply", "add", "subtract"):
+            s = node("ND_%s_color3" % t)
+            put(s, "in1", b(x.get("in1", 0.0)))
+            put(s, "in2", b(x.get("in2", 1.0 if t == "multiply" else 0.0)))
+            return s
+        if t == "mix":
+            s = node("ND_mix_color3")
+            put(s, "fg", b(x.get("fg", 0.0)))
+            put(s, "bg", b(x.get("bg", 0.0)))
+            put(s, "mix", b(x.get("mix", 0.0)), T_.Float)
+            return s
+        if t == "invert":
+            s = node("ND_subtract_color3")
+            put(s, "in1", b(x.get("amount", 1.0)))
+            put(s, "in2", b(x.get("in", 0.0)))
+            return s
+        if t in ("clamp", "smoothstep"):
+            s = node("ND_%s_color3" % t)
+            put(s, "in", b(x.get("in", 0.0)))
+            put(s, "low", b(x.get("low", 0.0)))
+            put(s, "high", b(x.get("high", 1.0)))
+            return s
+        if t == "remap":
+            s = node("ND_remap_color3")
+            for k, d in (("in", 0.0), ("inlow", 0.0), ("inhigh", 1.0), ("outlow", 0.0), ("outhigh", 1.0)):
+                put(s, k, b(x.get(k, d)))
+            return s
+        if t == "extract":
+            s = node("ND_extract_color3", T_.Float)
+            put(s, "in", b(x.get("in", 0.0)))
+            s.CreateInput("index", T_.Int).Set(min(int(x.get("index", 0)), 2))
+            return s
+        if t == "combine3":
+            s = node("ND_combine3_color3")
+            for k in ("in1", "in2", "in3"):
+                put(s, k, b(x.get(k, 0.0)), T_.Float)
+            return s
+        if t == "luminance":
+            s = node("ND_luminance_color3")
+            put(s, "in", b(x.get("in", 0.0)))
+            return s
+        if t == "hsvadjust":
+            s = node("ND_hsvadjust_color3")
+            put(s, "in", b(x.get("in", 0.0)))
+            s.CreateInput("amount", T_.Float3).Set(Gf.Vec3f(*[float(a) for a in (x.get("amount") or [0, 1, 1])][:3]))
+            return s
+        if t == "ifgreater":
+            s = node("ND_ifgreater_color3")
+            put(s, "value1", b(x.get("value1", 0.0)), T_.Float)
+            put(s, "value2", b(x.get("value2", 0.0)), T_.Float)
+            put(s, "in1", b(x.get("in1", 0.0)))
+            put(s, "in2", b(x.get("in2", 0.0)))
+            return s
+        if t == "spu:ramp":
+            # キーの間を順に mix で重ねる（線形 = clamp した比、smooth = smoothstep、constant = 次のキーを越えたら切り替え）
+            keys = sorted(x.get("keys") or [[0.0, 0.0]], key=lambda k: float(k[0]))
+            xin = b(x.get("in", 0.0))
+            out = keys[0][1]
+            for (p0, _), (p1, c1) in zip(keys, keys[1:]):
+                p0, p1 = float(p0), float(p1)
+                interp = x.get("interp", "linear")
+                if interp == "constant":
+                    f = node("ND_ifgreatereq_float", T_.Float)
+                    put(f, "value1", xin, T_.Float)
+                    f.CreateInput("value2", T_.Float).Set(p1)
+                    f.CreateInput("in1", T_.Float).Set(1.0)
+                    f.CreateInput("in2", T_.Float).Set(0.0)
+                elif interp == "smooth":
+                    f = node("ND_smoothstep_float", T_.Float)
+                    put(f, "in", xin, T_.Float)
+                    f.CreateInput("low", T_.Float).Set(p0)
+                    f.CreateInput("high", T_.Float).Set(max(p1, p0 + 1e-6))
+                else:
+                    f = node("ND_remap_float", T_.Float)
+                    put(f, "in", xin, T_.Float)
+                    f.CreateInput("inlow", T_.Float).Set(p0)
+                    f.CreateInput("inhigh", T_.Float).Set(max(p1, p0 + 1e-6))
+                    f.CreateInput("outlow", T_.Float).Set(0.0)
+                    f.CreateInput("outhigh", T_.Float).Set(1.0)
+                    cl = node("ND_clamp_float", T_.Float)
+                    cl.CreateInput("in", T_.Float).ConnectToSource(f.ConnectableAPI(), "out")
+                    cl.CreateInput("low", T_.Float).Set(0.0)
+                    cl.CreateInput("high", T_.Float).Set(1.0)
+                    f = cl
+                m = node("ND_mix_color3")
+                put(m, "fg", c1)
+                put(m, "bg", out)
+                m.CreateInput("mix", T_.Float).ConnectToSource(f.ConnectableAPI(), "out")
+                out = m
+            return out
+        if t == "spu:layer":
+            out = [0.0, 0.0, 0.0]
+            for L in x.get("layers") or []:
+                mode = L.get("mode", "over")
+                c = b(L.get("in", 0.0))
+                if mode == "over":
+                    top = c
+                elif mode == "screen":
+                    top = node("ND_screen_color3")
+                    put(top, "fg", c)
+                    put(top, "bg", out)
+                    top.CreateInput("mix", T_.Float).Set(1.0)
+                elif mode == "difference":
+                    d = node("ND_subtract_color3")
+                    put(d, "in1", out)
+                    put(d, "in2", c)
+                    top = node("ND_absval_color3")
+                    put(top, "in", d)
+                else:
+                    top = node({"multiply": "ND_multiply_color3", "add": "ND_add_color3", "subtract": "ND_subtract_color3",
+                                "lighten": "ND_max_color3", "darken": "ND_min_color3"}[mode])
+                    put(top, "in1", out)
+                    put(top, "in2", c)
+                a = L.get("alpha", 1.0)
+                if not G.is_node(a) and float(a[0] if isinstance(a, (list, tuple)) else a) == 1.0:
+                    out = top
+                    continue
+                m = node("ND_mix_color3")
+                put(m, "fg", top)
+                put(m, "bg", out)
+                put(m, "mix", b(a), T_.Float)
+                out = m
+            return out
+        raise LookupError(t)
+
+    try:
+        res = b(g)
+    except Exception:
+        res = None
+    if not isinstance(res, UsdShade.Shader):
+        stage.RemovePrim(gp)
+        return False
+    typ = C3 if is_color else T_.Float
+    if not is_color and res.GetOutput("out").GetTypeName() != T_.Float:
+        res = first(res)
+    elif is_color and res.GetOutput("out").GetTypeName() == T_.Float:
+        cv = node("ND_convert_float_color3")
+        cv.CreateInput("in", T_.Float).ConnectToSource(res.ConnectableAPI(), "out")
+        res = cv
+    o = ng.CreateOutput("out", typ)
+    o.ConnectToSource(res.ConnectableAPI(), "out")
+    inp.ConnectToSource(o)
+    return True
 
 
 def relink_texture(src, search_dirs):
@@ -712,6 +1009,10 @@ def finalize_stock(usd_path, mats, src_space, cache_root, stock_dir, bundle=True
         info["blendshapes_fixed"] = _sanitize_blendshapes(stage)
     except Exception:
         info["blendshapes_fixed"] = 0
+    try:
+        info["joints_fixed"] = _relative_joint_paths(stage)
+    except Exception as e:
+        print("[StockPasteUSD] ジョイントの名前を直せません: %s" % e)
     if not mats:
         if instance:
             try:
@@ -740,7 +1041,7 @@ def finalize_stock(usd_path, mats, src_space, cache_root, stock_dir, bundle=True
             cm = by_ascii.get(_akey(prim.GetName()))
         if not cm:
             continue
-        cm = copy.deepcopy(cm)
+        cm = matlang.upgrade(cm)             # 写しを作る。v1 で渡されても v2 にそろえる
         fill_default_colorspaces(cm)
         _convert_material_colors(cm, src_space, "lin_rec709")
         for T, _ in iter_textures(cm):
@@ -787,6 +1088,58 @@ def finalize_stock(usd_path, mats, src_space, cache_root, stock_dir, bundle=True
     info["textures"] = len(seen_tex)
     info["tex_dirs"] = sorted(used)
     return info
+
+
+def _relative_joint_paths(stage):
+    """
+    ジョイントの名前を UsdSkel の決まり（スケルトンからの相対パス "upper/lower"）に直す。
+    3ds Max 2026 の USD 書き出しは "/<ルート>/Bones/<ノードの階層>/upper" の形（先頭が / の絶対パス）で書き、
+    Unity の USD パッケージはこれを読めない（Ill-formed SdfPath。ボーンの動きが付かない。2026-12-17 実測）。
+    全ジョイントに共通する先頭の部分（ボーンでないノードの階層）を外す。Skeleton・SkelAnimation・メッシュの skel:joints を同じ規則で直す。
+    戻り値: 直したスケルトンの数
+    """
+    from pxr import UsdSkel, Vt
+
+    def common_dir(names):
+        parts = [n.split("/") for n in names]
+        k = 0
+        while all(len(p) > k + 1 for p in parts) and len(set(p[k] for p in parts)) == 1:
+            k += 1
+        return k
+
+    fixed, maps = 0, []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdSkel.Skeleton):
+            continue
+        attr = UsdSkel.Skeleton(prim).GetJointsAttr()
+        joints = list(attr.Get() or [])
+        if not joints or not all(str(j).startswith("/") for j in joints):
+            continue
+        names = [str(j).lstrip("/") for j in joints]
+        k = common_dir(names)
+        new = ["/".join(n.split("/")[k:]) for n in names]
+        if len(set(new)) != len(new) or not all(new):
+            continue
+        m = dict(zip([str(j) for j in joints], new))
+        attr.Set(Vt.TokenArray(new))
+        maps.append(m)
+        fixed += 1
+    if not maps:
+        return 0
+    m_all = {}
+    for m in maps:
+        m_all.update(m)
+    for prim in stage.Traverse():
+        attrs = []
+        if prim.IsA(UsdSkel.Animation):
+            attrs.append(UsdSkel.Animation(prim).GetJointsAttr())
+        if prim.HasAttribute("skel:joints"):
+            attrs.append(prim.GetAttribute("skel:joints"))
+        for a in attrs:
+            v = a.Get()
+            if v and any(str(j) in m_all for j in v):
+                a.Set(Vt.TokenArray([m_all.get(str(j), str(j)) for j in v]))
+    return fixed
 
 
 def _sanitize_blendshapes(stage):
@@ -1463,8 +1816,8 @@ def _from_mtlx(prim):
         return None
     sid = shader.GetIdAttr().Get() or ""
     if "open_pbr_surface" in sid:
-        names = {v: k for k, v in MTLX_MAP.items()}
-        names["emission_luminance"] = "emission_weight"
+        # v2 の名前そのまま（emission_luminance は単位なしの倍率として書かれている → 最後に nits にする。_author_mtlx と対）
+        names = {n: n for n in matlang.NAMES}
     elif "standard_surface" in sid:
         names = dict(_MTLX_STD)
     else:
@@ -1472,10 +1825,10 @@ def _from_mtlx(prim):
     cm = {"name": prim.GetName(), "model": "mtlx"}
 
     def trace(inp):
-        T, sh, out = {}, None, None
+        T, sh = {}, None
         try:
             s_ = inp.GetConnectedSources()[0][0]
-            sh, out = UsdShade.Shader(s_.source.GetPrim()), s_.sourceName
+            sh = UsdShade.Shader(s_.source.GetPrim())
         except Exception:
             return None
         for _ in range(8):
@@ -1532,10 +1885,21 @@ def _from_mtlx(prim):
         else:
             v = inp.Get()
             if v is not None:
-                P["value"] = [float(x) for x in v] if KIND.get(key) == "c" else float(v)
+                k_ = KIND.get(key)
+                P["value"] = [float(x) for x in v] if k_ == "c" else bool(v) if k_ == "b" else float(v)
         if P:
             cm[key] = P
-    return cm
+    if "open_pbr_surface" in sid:
+        # すでに v2 の名前。発光だけ「単位なし → nits」にして v2 として返す（v1 の暗黙の既定値を足さないように）
+        el = cm.get("emission_luminance")
+        if el and el.get("value") is not None:
+            el["value"] = matlang.units.weight_to_luminance(el["value"])
+        elif el and el.get("tex"):
+            el["value"] = matlang.units.weight_to_luminance(1.0)
+        if "normal" in cm:
+            cm["geometry_normal"] = cm.pop("normal")
+        cm["schema"] = matlang.SCHEMA_VERSION
+    return matlang.upgrade(cm)
 
 
 def read_materials(usd_path, dst_space):
@@ -1570,6 +1934,7 @@ def read_materials(usd_path, dst_space):
             cm = _from_preview(prim)
         if not cm:
             continue
+        cm = matlang.upgrade(cm)             # v3.x のストック（v1）もここで v2 にそろえる
         for T, is_color in iter_textures(cm):
             f = T.get("file") or ""
             if f and not os.path.isabs(f) and "://" not in f:
@@ -1665,7 +2030,7 @@ def _convert_skel(prim, perm, signs, scale, C, Ci, default):
     UsdSkel（リグ・ウェイト・ブレンドシェイプ）の軸・単位変換。
     行列（バインド / レスト / メッシュのバインド）は C^-1 M C、移動は軸入れ替え＋スケール、回転はクォータニオンを同じ変換で置き換える。
     """
-    from pxr import Gf, Vt
+    from pxr import Gf
     tn = prim.GetTypeName()
     if tn not in ("Skeleton", "SkelAnimation", "BlendShape") and not prim.HasAttribute("primvars:skel:geomBindTransform"):
         return
@@ -1877,7 +2242,7 @@ def write_visible_layer(usd_path, out_path):
 def _keep_only(stage, include):
     """一部だけ貼る: include（プリムのパス）とその子・親だけを残し、ほかのジオメトリを読み込み対象から外す。
     マテリアル・スケルトン・アニメーションは、残したものが使うので外さない"""
-    from pxr import Sdf, Usd, UsdGeom, UsdShade, UsdSkel
+    from pxr import Sdf, Usd, UsdShade, UsdSkel
 
     inc = [Sdf.Path(p) for p in include if p]
     if not inc:
@@ -2524,7 +2889,7 @@ def deactivate_prims(layer_path, paths):
 
 def write_material_scope(usd_path, names, up="Y", mpu=0.01):
     """マテリアルだけのストック用の USD: /Materials の下に、名前だけの Material を並べる（中身は finalize_stock が書く）"""
-    from pxr import Sdf, Usd, UsdGeom, UsdShade
+    from pxr import Usd, UsdGeom, UsdShade
 
     if os.path.exists(usd_path):
         os.remove(usd_path)
@@ -2979,7 +3344,7 @@ def render_thumbnail(usd_path, png_path, colors=None, size=256, max_faces=24000)
     Q = qt()
     if Q is None:
         max_faces = min(max_faces, 6000)      # Qt が無い環境（Blender / Unreal）は numpy で描く
-    from pxr import Usd, UsdGeom, UsdShade, Gf
+    from pxr import Usd, UsdGeom, Gf
 
     stage = Usd.Stage.Open(usd_path)
     up = UsdGeom.GetStageUpAxis(stage)

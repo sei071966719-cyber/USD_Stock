@@ -11,13 +11,25 @@ _Q = core.qt()
 if _Q is None:
     raise ImportError("PySide が見つかりません")
 QtCore, QtGui, QtWidgets = _Q
+# PySide6 では QtGui、PySide2 では QtWidgets にある
+_QActionGroup = getattr(QtGui, "QActionGroup", None) or QtWidgets.QActionGroup
+_QShortcut = getattr(QtGui, "QShortcut", None) or QtWidgets.QShortcut
 
-APP_BADGE = {"maya": ("Maya", "#2aa198"), "max": ("Max", "#3b82c4"), "blender": ("Blender", "#e87d0d"),
-             "houdini": ("Houdini", "#d9541e"), "nuke": ("Nuke", "#c9a000"), "unreal": ("UE", "#555555"),
-             "unity": ("Unity", "#333333"),
-             "painter": ("Painter", "#b0306a")}
+# 作ったツール。色はタイルの下端の細い帯にだけ使う（Unreal のコンテンツブラウザのアセットの種類の色の帯と同じ見せ方）
+APP_BADGE = {"maya": ("Maya", "#3a9e96"), "max": ("3ds Max", "#4a7fb0"), "blender": ("Blender", "#c9772a"),
+             "houdini": ("Houdini", "#c0603a"), "nuke": ("Nuke", "#b39a2e"), "unreal": ("Unreal", "#8a8a8a"),
+             "unity": ("Unity", "#6e6e6e"),
+             "painter": ("Painter", "#a2506f")}
+KIND_LABEL = {"animation": "動き", "material": "マテリアル"}
+ROLE_META = 0x0101          # Qt.UserRole + 1: 2 行目（ツール・日時）
+ROLE_APP = 0x0102
 _WINDOW = None
 _TOAST = None
+# 主な操作（ストック・ペースト）のボタン。色は DCC のテーマの選択色を使う（独自の色を足さない）
+_PRIMARY_QSS = ("QPushButton#spuPrimary, QToolButton#spuPrimary{background:palette(highlight);color:palette(highlighted-text);"
+                "border:none;border-radius:2px;padding:4px 14px;font-weight:bold;}"
+                "QPushButton#spuPrimary:hover, QToolButton#spuPrimary:hover{background:palette(highlight);}"
+                "QPushButton#spuPrimary:pressed, QToolButton#spuPrimary:pressed{padding-top:5px;}")
 
 
 def toast(text, error=False):
@@ -31,10 +43,11 @@ def toast(text, error=False):
             _TOAST.close()
     except RuntimeError:
         pass
-    t = QtWidgets.QLabel("Stock USD   " + text, parent)
+    t = QtWidgets.QLabel(text, parent)
     t.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint)
-    t.setStyleSheet("QLabel{background:rgba(30,30,30,230);color:#eee;border:1px solid %s;border-radius:6px;"
-                    "padding:8px 16px;font-size:13px;}" % ("#ff6b6b" if error else "#7fe0c4"))
+    # DCC のビューポート内メッセージ（Maya の inViewMessage）に合わせた、色を足さない落ち着いた帯。エラーだけ左端を赤に
+    t.setStyleSheet("QLabel{background:#2a2a2a;color:#ddd;border:1px solid #444;border-left:3px solid %s;"
+                    "padding:7px 14px;font-size:12px;}" % ("#d9534f" if error else "#666"))
     t.adjustSize()
     g = parent.geometry()
     t.move(g.x() + (g.width() - t.width()) // 2, g.y() + 70)
@@ -46,8 +59,8 @@ def toast(text, error=False):
 
 # ウィンドウに出さない項目（既定値のまま動く。設定は ~/.stock_paste_usd/config.json で変えられる）
 #   paste_instances = 同じ形はインスタンス（オン）、native_materials = 同じツールなら元のマテリアル（オン）、
-#   namespace = 名前空間（オフ）、point_cache = 頂点アニメを USD から読む（オン）、thumbnail = サムネイル（オン）、accept = 受信（オン）
-SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail", "accept"}
+#   namespace = 名前空間（オフ）、point_cache = 頂点アニメを USD から読む（オン）、thumbnail = サムネイル（オン）
+SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail"}
 
 class _StockList(QtWidgets.QListWidget):
     deletePressed = QtCore.Signal()
@@ -57,6 +70,75 @@ class _StockList(QtWidgets.QListWidget):
             self.deletePressed.emit()
             return
         super(_StockList, self).keyPressEvent(ev)
+
+
+class _TileDelegate(QtWidgets.QStyledItemDelegate):
+    """アセットブラウザのタイル: サムネイル（下端に作ったツールの色の帯）・名前 1 行（左寄せ・省略）・灰色の 2 行目。
+    参考: Unreal のコンテンツブラウザ（タイル・種類の色の帯）、Blender のアセットブラウザ（サムネイル＋名前）"""
+
+    def __init__(self, view):
+        super(_TileDelegate, self).__init__(view)
+        self.view = view
+
+    def thumb(self):
+        return self.view.iconSize().width()
+
+    def sizeHint(self, option, index):
+        s = self.thumb()
+        fm = option.fontMetrics
+        return QtCore.QSize(s + 8, s + 10 + fm.height() * 2 + 2)
+
+    def paint(self, p, option, index):
+        p.save()
+        pal = option.palette
+        r = option.rect.adjusted(2, 2, -2, -2)
+        sel = bool(option.state & QtWidgets.QStyle.State_Selected)
+        hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
+        if sel:
+            c = QtGui.QColor(pal.color(QtGui.QPalette.Highlight))
+            c.setAlpha(70)
+            p.fillRect(r, c)
+        elif hover:
+            p.fillRect(r, QtGui.QColor(255, 255, 255, 14))
+        s = self.thumb()
+        tr = QtCore.QRect(r.x() + (r.width() - s) // 2, r.y() + 2, s, s)
+        p.fillRect(tr, QtGui.QColor("#202020"))
+        pm = index.data(QtCore.Qt.DecorationRole)
+        if isinstance(pm, QtGui.QIcon):
+            pm = pm.pixmap(s, s)
+        app = index.data(ROLE_APP) or ""
+        if pm is not None and not pm.isNull():
+            img = pm.scaled(s, s, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+            p.drawPixmap(tr.x() + (s - img.width()) // 2, tr.y() + (s - img.height()) // 2, img)
+        else:
+            # サムネイルが無い: ツール名を薄く（何で作ったかは分かるように）
+            p.setPen(QtGui.QColor("#4a4a4a"))
+            f = QtGui.QFont(option.font)
+            f.setPixelSize(max(10, s // 7))
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(tr, QtCore.Qt.AlignCenter, APP_BADGE.get(app, (app or "USD",))[0])
+        badge = APP_BADGE.get(app)
+        if badge:
+            p.fillRect(QtCore.QRect(tr.x(), tr.bottom() - 2, s, 3), QtGui.QColor(badge[1]))
+        if sel:
+            p.setPen(QtGui.QPen(pal.color(QtGui.QPalette.Highlight), 1))
+            p.drawRect(r.adjusted(0, 0, -1, -1))
+        fm = option.fontMetrics
+        tx = QtCore.QRect(tr.x(), tr.bottom() + 4, s, fm.height())
+        p.setFont(option.font)
+        p.setPen(pal.color(QtGui.QPalette.HighlightedText if sel else QtGui.QPalette.Text))
+        p.drawText(tx, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                   fm.elidedText(index.data(QtCore.Qt.DisplayRole) or "", QtCore.Qt.ElideRight, s))
+        f2 = QtGui.QFont(option.font)
+        f2.setPointSizeF(max(6.5, option.font.pointSizeF() * 0.88))
+        p.setFont(f2)
+        p.setPen(QtGui.QColor("#8a8a8a"))
+        fm2 = QtGui.QFontMetrics(f2)
+        tx2 = QtCore.QRect(tr.x(), tx.bottom() + 1, s, fm.height())
+        p.drawText(tx2, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                   fm2.elidedText(index.data(ROLE_META) or "", QtCore.Qt.ElideRight, s))
+        p.restore()
 
 
 class PartialPasteDialog(QtWidgets.QDialog):
@@ -157,264 +239,310 @@ class StockPasteWindow(QtWidgets.QWidget):
         super(StockPasteWindow, self).__init__(parent)
         self.setWindowFlags(QtCore.Qt.Window | QtCore.Qt.Tool)
         self.setObjectName("StockPasteUSDWindow")
-        self.setWindowTitle("%s  (%s)" % (TOOL_NAME, core.host.label()))
-        self.resize(440, 640)
+        self.setWindowTitle("%s — %s" % (TOOL_NAME, core.host.label()))
+        self.resize(460, 660)
         self._icons = {}
         self._sig = None
         self._build()
         self.refresh(True)
 
-    def _check(self, label, key, tip=None):
-        cb = QtWidgets.QCheckBox(label)
-        cb.setChecked(bool(core.opt(key)))
-        cb.toggled.connect(lambda v, k=key: core.set_opt(k, bool(v)))
+    # ---------- 組み立て
+    # 参考にした並び（Unreal のコンテンツブラウザ・Blender のアセットブラウザ・Quixel Bridge）:
+    #   上 = 作る操作と検索・表示の大きさ・設定のメニュー / 中 = サムネイルのタイル / 下 = 件数と主な操作（ペースト）
+    #   めったに変えない設定は「設定」メニューへ（ボタンやチェックを並べない）
+    def _hidden(self):
+        return set(getattr(core.host, "UI_HIDE", ()) or ())
+
+    def _toggle(self, label, key, tip=None):
+        """書き出しに含めるもの: 押したままになる平らなボタン（DCC のツールバーのトグルと同じ見た目）"""
+        b = QtWidgets.QToolButton()
+        b.setText(label)
+        b.setCheckable(True)
+        b.setAutoRaise(True)
+        b.setChecked(bool(core.opt(key)))
+        b.toggled.connect(lambda v, k=key: core.set_opt(k, bool(v)))
         if tip:
-            cb.setToolTip(tip)
-        if key in set(getattr(core.host, "UI_HIDE", ()) or ()) | SIMPLE_HIDE:
-            cb.setVisible(False)
-        return cb
+            b.setToolTip(tip)
+        b.setVisible(key not in self._hidden())
+        return b
+
+    def _menu_check(self, menu, label, key, tip=None, after=None):
+        if key in self._hidden():
+            return None
+        a = menu.addAction(label)
+        a.setCheckable(True)
+        a.setChecked(bool(core.opt(key)))
+        if tip:
+            a.setToolTip(tip)
+
+        def on(v, k=key):
+            core.set_opt(k, bool(v))
+            if after:
+                after()
+        a.toggled.connect(on)
+        return a
+
+    def _menu_choice(self, menu, title, key, items, tip=None):
+        """値を 1 つ選ぶ設定: サブメニューのラジオ（今の値をタイトルに出す）"""
+        sub = menu.addMenu(title)
+        if tip:
+            sub.setToolTipsVisible(True)
+            sub.menuAction().setToolTip(tip)
+        grp = _QActionGroup(sub)
+        grp.setExclusive(True)
+        cur = core.opt(key)
+        keys = [k for k, _ in items]
+        if cur not in keys:
+            cur = keys[0]
+
+        def label(k):
+            return "%s: %s" % (title, dict(items)[k])
+        for k, lab in items:
+            a = sub.addAction(lab)
+            a.setCheckable(True)
+            a.setChecked(k == cur)
+            grp.addAction(a)
+            a.triggered.connect(lambda _c=False, k_=k: (core.set_opt(key, k_), sub.setTitle(label(k_))))
+        sub.setTitle(label(cur))
+        return sub
+
+    def _settings_menu(self):
+        h = core.host
+        hide = self._hidden()
+        m = QtWidgets.QMenu(self)
+        m.setToolTipsVisible(True)
+        m.addSection("書き出し")
+        if getattr(h, "RIG_BAKE", False) and "rig" not in hide:
+            self._menu_choice(m, "リグの焼き込み", "rig_bake",
+                              [("auto", "自動"), ("always", "常に"), ("never", "しない")],
+                              "自動 = ジョイントのチェーンが分かれたリグだけ焼き込む\n"
+                              "常に = スキンがあれば必ず焼き込む（コントローラーの形はボーンに付けて持っていく）\n"
+                              "しない = Maya USD のスケルトンのまま")
+        targets_r = list(getattr(h, "RENDER_TARGETS", []) or [])
+        if targets_r:
+            self._menu_choice(m, "組むマテリアル", "render_target", targets_r,
+                              "貼る先で組むマテリアル（選んだレンダラーが無いときは、いつもの組み方）")
+        self._menu_choice(m, "形式", "format", [(".usdc", ".usdc（バイナリ・速い）"), (".usda", ".usda（テキスト）")])
+        self._menu_check(m, "サムネイルを作る", "thumbnail")
+        m.addSection("貼り付け")
+        self._menu_check(m, "非表示のものも読む", "include_hidden",
+                         "オフ: 非表示のオブジェクトは読み込まない（大きな背景で速い）")
+        self._menu_check(m, "同じ形はインスタンス", "paste_instances",
+                         "ストックでまとめた同じ形のメッシュを、形を共有して貼る（シーンが軽くなる）")
+        if getattr(h, "POINT_CACHE", False) is True:
+            self._menu_check(m, "頂点アニメは USD から読む", "point_cache",
+                             "オフ: Maya USD の標準の読み込み（重い。ストックを消しても動きが残る）")
+        self._menu_check(m, "同じツールなら元のマテリアル", "native_materials",
+                         "同じツールで作ったストックは、元のマテリアル（ノード構成・全設定）をそのまま再現する")
+        self._menu_check(m, "名前空間に入れる", "namespace",
+                         "Maya: ストック名の名前空間へ / その他: 名前の先頭にストック名を付ける")
+        targets = list(getattr(h, "MATERIAL_TARGETS", []) or [])
+        if targets:
+            self._menu_choice(m, "マテリアル", "material_target", [(t, t) for t in targets],
+                              "ペースト時に作るマテリアルの種類（auto = 元に近いものを自動で選ぶ）")
+        modes = list(getattr(h, "UDIM_MODES", []) or [])
+        if modes:
+            self._menu_choice(m, "UDIM", "max_udim", [(k, lab.replace("UDIM: ", "")) for k, lab in modes],
+                              "1枚 = レンダラーの UDIM 対応マップ 1 つ / タイル別 = タイルごとの Bitmap（ビューポートにも出る）")
+        m.addSection("共有")
+        m.addAction("保存先を変更...", self.on_change_root)
+        m.addAction("保存先のフォルダを開く", lambda: QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(core.stocks_dir())))
+        return m
 
     def _build(self):
+        self.setStyleSheet(_PRIMARY_QSS)
+        hide = self._hidden()
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(6, 6, 6, 4)
+        lay.setSpacing(4)
 
+        # 1 段目: 名前・ストック（主な操作）
         row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
         self.name_edit = QtWidgets.QLineEdit()
-        self.name_edit.setPlaceholderText("名前（空欄で自動）")
+        self.name_edit.setPlaceholderText("ストックの名前（空欄で自動）")
+        self.name_edit.setClearButtonEnabled(True)
         self.name_edit.returnPressed.connect(self.on_stock)
-        hide = set(getattr(core.host, "UI_HIDE", ()) or ()) | SIMPLE_HIDE     # そのツールでは意味の無い項目（Painter のリグなど）
-        b = QtWidgets.QPushButton(getattr(core.host, "STOCK_LABEL", "ストック"))
-        b.clicked.connect(self.on_stock)
-        ba = QtWidgets.QPushButton("モーションのみ")
-        ba.setToolTip("選んだキャラの動き（ボーン・ブレンドシェイプ・全体の移動）だけをストックします。\n"
-                      "ペーストすると、選んでいるキャラに名前で対応付けて動きを付けます")
-        ba.clicked.connect(self.on_stock_animation)
         row.addWidget(self.name_edit, 1)
-        row.addWidget(b)
-        row.addWidget(ba)
-        ba.setVisible("animation_only" not in hide)
+        sb = QtWidgets.QToolButton()
+        sb.setObjectName("spuPrimary")
+        sb.setText(getattr(core.host, "STOCK_LABEL", "ストック"))
+        sb.setToolTip("選んだものをストックします（Ctrl+Enter）")
+        sb.clicked.connect(self.on_stock)
+        if "animation_only" not in hide:
+            mm = QtWidgets.QMenu(sb)
+            a = mm.addAction("動きだけストック")
+            a.setToolTip("選んだキャラの動き（ボーン・ブレンドシェイプ・全体の移動）だけ。\n"
+                         "ペーストすると、選んでいるキャラに名前で対応付けて動きを付けます")
+            a.triggered.connect(self.on_stock_animation)
+            mm.setToolTipsVisible(True)
+            sb.setMenu(mm)
+            sb.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        row.addWidget(sb)
         lay.addLayout(row)
 
+        # 2 段目: 含めるもの（トグル）・設定メニュー
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(self._check("マテリアル", "materials", "マテリアルとテクスチャを共通形式で含める"))
-        row.addWidget(self._check("モーション", "animation",
-                                  "再生範囲のアニメーションも書き出す（オフなら現在フレームだけ・高速）"))
-        row.addWidget(self._check("リグ", "rig", "ジョイント・ウェイト（スキン）・ブレンドシェイプも書き出す"))
-        if getattr(core.host, "RIG_BAKE", False) and "rig" not in hide:
-            # コンストレイン・IK などで動くリグの焼き込み（Maya）
-            self.bake = QtWidgets.QComboBox()
-            for k, label in (("auto", "焼込: 自動"), ("always", "焼込: 常に"), ("never", "焼込: しない")):
-                self.bake.addItem(label, k)
-            self.bake.setToolTip(
-                "リグの書き出し方\n"
-                "自動 = ジョイントのチェーンが分かれたリグ（グループの下に別々のチェーンがある）だけ焼き込む\n"
-                "常に = スキンがあれば必ず焼き込む（コントローラー・コンストレイン・IK を持っていかず、\n"
-                "　　　 評価したジョイントの動きを毎フレーム 1 つのスケルトンに焼き込む）\n"
-                "しない = 今までどおり（Maya USD のスケルトン）")
-            keys = ["auto", "always", "never"]
-            cur = core.opt("rig_bake")
-            self.bake.setCurrentIndex(keys.index(cur) if cur in keys else 0)
-            self.bake.currentIndexChanged.connect(lambda i: core.set_opt("rig_bake", self.bake.itemData(i)))
-            row.addWidget(self.bake)
-        targets_r = list(getattr(core.host, "RENDER_TARGETS", []) or [])
-        if targets_r:
-            # Painter: 貼る先でどのマテリアルで組むか
-            self.render_target = QtWidgets.QComboBox()
-            for k, label in targets_r:
-                self.render_target.addItem(label, k)
-            self.render_target.setToolTip(
-                "貼る先で組むマテリアル\n"
-                "自動 = 貼る先のレンダラーに合わせる（今までどおり）\n"
-                "Arnold = Maya: aiStandardSurface / 3ds Max: ai_standard_surface\n"
-                "V-Ray = Maya・3ds Max: VRayMtl\n"
-                "Blender・標準 = Blender: Principled BSDF / Maya: Standard Surface / 3ds Max: フィジカルマテリアル\n"
-                "（Blender はどれを選んでも Principled BSDF。選んだレンダラーが貼る先に無いときは、いつもの組み方になります）")
-            keys = [k for k, _ in targets_r]
-            cur = core.opt("render_target")
-            self.render_target.setCurrentIndex(keys.index(cur) if cur in keys else 0)
-            self.render_target.currentIndexChanged.connect(
-                lambda i: core.set_opt("render_target", self.render_target.itemData(i)))
-            row.addWidget(self.render_target)
-        row.addWidget(self._check("サムネ", "thumbnail"))
+        row.setSpacing(2)
+        lab = QtWidgets.QLabel("含める")
+        lab.setStyleSheet("color:#8a8a8a;")
+        row.addWidget(lab)
+        row.addWidget(self._toggle("マテリアル", "materials", "マテリアルとテクスチャを共通形式で含める"))
+        row.addWidget(self._toggle("動き", "animation", "再生範囲のアニメーションも書き出す（オフなら今のフレームだけ・速い）"))
+        row.addWidget(self._toggle("リグ", "rig", "ジョイント・ウェイト・ブレンドシェイプ（とコントローラーの形）も書き出す"))
+        for text, fn in getattr(core.host, "UI_EXTRA_BUTTONS", ()) or ():
+            x = QtWidgets.QToolButton()
+            x.setText(text)
+            x.setAutoRaise(True)
+            x.clicked.connect(lambda _c=False, f=fn: f())
+            row.addWidget(x)
         row.addStretch(1)
-        self.fmt = QtWidgets.QComboBox()
-        self.fmt.addItems([".usdc", ".usda"])
-        self.fmt.setToolTip(".usdc = バイナリ（速い・小さい）\n.usda = テキスト（中身を読める）")
-        self.fmt.setCurrentText(core.opt("format"))
-        self.fmt.currentTextChanged.connect(lambda v: core.set_opt("format", v))
-        row.addWidget(self.fmt)
+        st = QtWidgets.QToolButton()
+        st.setText("設定")
+        st.setAutoRaise(True)
+        st.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        st.setMenu(self._settings_menu())
+        row.addWidget(st)
+        lay.addLayout(row)
+
+        # 3 段目: 検索・サムネイルの大きさ
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("検索")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._apply_search)
+        row.addWidget(self.search, 1)
+        self.size = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.size.setRange(56, 192)
+        self.size.setSingleStep(8)
+        self.size.setValue(96)
+        self.size.setFixedWidth(90)
+        self.size.setToolTip("サムネイルの大きさ（一覧の上で Ctrl+ホイールでも変えられます）")
+        self.size.valueChanged.connect(self._set_tile)
+        row.addWidget(self.size)
         lay.addLayout(row)
 
         self.list = _StockList()
         self.list.setViewMode(QtWidgets.QListView.IconMode)
-        self.list.setIconSize(QtCore.QSize(96, 96))
-        self.list.setGridSize(QtCore.QSize(116, 142))
         self.list.setResizeMode(QtWidgets.QListView.Adjust)
         self.list.setMovement(QtWidgets.QListView.Static)
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        self.list.setWordWrap(True)
         self.list.setUniformItemSizes(True)
+        self.list.setMouseTracking(True)
+        self.list.setSpacing(2)
+        self.list.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.list.setItemDelegate(_TileDelegate(self.list))
         self.list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self.on_context_menu)
         self.list.itemDoubleClicked.connect(lambda it: self._paste([core.get_stock(it.data(QtCore.Qt.UserRole))]))
         self.list.deletePressed.connect(self.on_delete)
+        self.list.viewport().installEventFilter(self)
+        self.list.itemSelectionChanged.connect(self._update_count)
         lay.addWidget(self.list, 1)
+        self._set_tile(self.size.value())
 
+        # 下: 件数・取り消し・ペースト
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(self._check("名前空間", "namespace",
-                                  "Maya: ストック名の名前空間へ\nその他: 名前の先頭にストック名を付ける"))
-        row.addWidget(self._check("非表示", "include_hidden",
-                                  "オフ: 非表示のオブジェクトは読み込まない（大きな背景で速い）\nオン: 非表示のものも読み込む（非表示のまま）"))
-        row.addWidget(self._check("インスタンス", "paste_instances",
-                                  "ストックでまとめた同じ形のメッシュを、インスタンス（形の共有）として貼る（シーンが軽くなる）\n"
-                                  "オフ: それぞれ別のメッシュとして貼る（1 つだけ形を編集したいとき）"))
-        if getattr(core.host, "POINT_CACHE", False) is True:
-            row.addWidget(self._check("頂点キャッシュ", "point_cache",
-                                      "頂点アニメーション（毎フレームの頂点位置）を、ストックの USD から直接読むデフォーマーで付ける（速い・軽い）\n"
-                                      "オフ: Maya USD の標準の読み込み（フレームごとのメッシュを作るので重い。ストックを消しても動きが残る）"))
-        row.addWidget(self._check("元マテリアル", "native_materials",
-                                  "同じツールで作ったストックを貼るときは、元のマテリアル（ノード構成・全設定）をそのまま再現する\n"
-                                  "オフ: 常に標準ノードで組み直す"))
-        targets = list(getattr(core.host, "MATERIAL_TARGETS", []) or [])
-        if targets:
-            row.addWidget(QtWidgets.QLabel("マテリアル"))
-            self.target_mat = QtWidgets.QComboBox()
-            self.target_mat.addItems(targets)
-            self.target_mat.setToolTip("ペースト時に作るマテリアルの種類\nauto = 元のマテリアルに近いものを自動で選ぶ")
-            cur = core.opt("material_target")
-            self.target_mat.setCurrentText(cur if cur in targets else targets[0])
-            self.target_mat.currentTextChanged.connect(lambda v: core.set_opt("material_target", v))
-            row.addWidget(self.target_mat)
-        modes = list(getattr(core.host, "UDIM_MODES", []) or [])
-        if modes:
-            self.udim = QtWidgets.QComboBox()
-            for k, label in modes:
-                self.udim.addItem(label, k)
-            self.udim.setToolTip("UDIM テクスチャの読み込み方\n1ノード: レンダラーの UDIM 対応マップ 1 つ（Arnold は ai_image）\n"
-                                 "MultiTile: タイルごとの Bitmap。ビューポートにも表示される")
-            keys = [k for k, _ in modes]
-            cur = core.opt("max_udim")
-            self.udim.setCurrentIndex(keys.index(cur) if cur in keys else 0)
-            self.udim.currentIndexChanged.connect(lambda i: core.set_opt("max_udim", self.udim.itemData(i)))
-            row.addWidget(self.udim)
-        row.addStretch(1)
-        for text, fn in getattr(core.host, "UI_EXTRA_BUTTONS", ()) or ():
-            x = QtWidgets.QPushButton(text)
-            x.clicked.connect(lambda _c=False, f=fn: f())
-            row.addWidget(x)
+        row.setSpacing(4)
         if hasattr(core.host, "undo_last_paste"):
             u = QtWidgets.QPushButton("取り消し")
             u.setToolTip("最後のペーストを削除します")
             u.clicked.connect(core.host.undo_last_paste)
             row.addWidget(u)
         b = QtWidgets.QPushButton("ペースト")
+        b.setObjectName("spuPrimary")
+        b.setToolTip("選んだストックを貼り付けます（選んでいなければ最新のもの。ダブルクリックでも貼れます）")
         b.clicked.connect(self.on_paste)
         row.addWidget(b)
         lay.addLayout(row)
 
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("送信先"))
-        self.target = QtWidgets.QComboBox()
-        self.target.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.target.setMinimumContentsLength(18)
-        b = QtWidgets.QPushButton("送信")
-        b.clicked.connect(self.on_send)
-        row.addWidget(self.target, 1)
-        row.addWidget(b)
-        lay.addLayout(row)
-
-        row = QtWidgets.QHBoxLayout()
-        for label, fn in (("名前変更", self.on_rename), ("削除", self.on_delete),
-                          ("フォルダ", self.on_open_folder), ("保存先...", self.on_change_root)):
-            bb = QtWidgets.QPushButton(label)
-            bb.clicked.connect(fn)
-            row.addWidget(bb)
-        lay.addLayout(row)
-
-        cb = self._check("受信する", "accept")
-        cb.toggled.connect(lambda v: core.write_heartbeat())
-        lay.addWidget(cb)
+        # ステータスバー: 件数・保存先（右クリックのメニューに名前変更・削除など）
         self.status = QtWidgets.QLabel()
-        self.status.setStyleSheet("color:#999;font-size:11px;")
+        self.status.setStyleSheet("color:#8a8a8a;font-size:11px;")
         self.status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self.status.setWordWrap(True)
         lay.addWidget(self.status)
+        _QShortcut(QtGui.QKeySequence("Ctrl+Return"), self, self.on_stock)
+        _QShortcut(QtGui.QKeySequence("F2"), self, self.on_rename)
+        _QShortcut(QtGui.QKeySequence("Ctrl+F"), self, self.search.setFocus)
+
+    def _set_tile(self, s):
+        self.list.setIconSize(QtCore.QSize(s, s))
+        fm = self.list.fontMetrics()
+        self.list.setGridSize(QtCore.QSize(s + 12, s + 14 + fm.height() * 2))
+
+    def eventFilter(self, obj, ev):
+        # 一覧の上で Ctrl+ホイール: サムネイルの大きさ（Blender・Unreal と同じ操作）
+        if ev.type() == QtCore.QEvent.Wheel and ev.modifiers() & QtCore.Qt.ControlModifier:
+            d = ev.angleDelta().y()
+            self.size.setValue(self.size.value() + (16 if d > 0 else -16))
+            return True
+        return super(StockPasteWindow, self).eventFilter(obj, ev)
+
+    def _apply_search(self, text=None):
+        t = (self.search.text() if text is None else text).strip().lower()
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            hay = ("%s %s" % (it.text(), it.data(ROLE_META) or "")).lower()
+            it.setHidden(bool(t) and not all(w in hay for w in t.split()))
+        self._update_count()
+
+    def _update_count(self):
+        n = self.list.count()
+        shown = sum(1 for i in range(n) if not self.list.item(i).isHidden())
+        sel = len(self.list.selectedItems())
+        parts = ["%d 件" % n if shown == n else "%d / %d 件" % (shown, n)]
+        if sel:
+            parts.append("%d 件を選択" % sel)
+        root = core.stock_location()
+        self.status.setText("   ".join(parts) + "   " + root)
+        self.status.setToolTip("保存先: %s" % root)
 
     # ---------- 表示
     def _icon(self, stock):
-        key = (stock.id, os.path.getmtime(stock.thumb) if stock.thumb else 0)
-        ic = self._icons.get(key)
-        if ic is not None:
-            return ic
-        size = 96
-        pm = QtGui.QPixmap(size, size)
-        pm.fill(QtGui.QColor("#2b2b2b"))
-        p = QtGui.QPainter(pm)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
-        img = QtGui.QPixmap(stock.thumb) if stock.thumb else QtGui.QPixmap()
-        if not img.isNull():
-            img = img.scaled(size - 4, size - 4, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-            p.drawPixmap((size - img.width()) // 2, (size - img.height()) // 2, img)
-        else:
-            p.setPen(QtGui.QColor("#777"))
-            p.drawText(pm.rect(), QtCore.Qt.AlignCenter, "No Image")
-        badge = APP_BADGE.get(stock.app)
-        if badge:
-            f = p.font()
-            f.setPixelSize(10)
-            f.setBold(True)
-            p.setFont(f)
-            w = QtGui.QFontMetrics(f).horizontalAdvance(badge[0]) + 8
-            r = QtCore.QRectF(size - w - 3, 3, w, 14)
-            p.setPen(QtCore.Qt.NoPen)
-            p.setBrush(QtGui.QColor(badge[1]))
-            p.drawRoundedRect(r, 3, 3)
-            p.setPen(QtGui.QColor("white"))
-            p.drawText(r, QtCore.Qt.AlignCenter, badge[0])
-        p.end()
-        ic = QtGui.QIcon(pm)
-        self._icons[key] = ic
-        return ic
+        key = stock.thumb_key
+        pm = self._icons.get(key)
+        if pm is not None:
+            return pm
+        pm = QtGui.QPixmap(stock.thumb) if stock.thumb else QtGui.QPixmap()
+        if not pm.isNull() and max(pm.width(), pm.height()) > 256:
+            pm = pm.scaled(256, 256, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        self._icons[key] = pm
+        return pm
 
     def refresh(self, force=False):
         if not self.isVisible() and not force:
             return
         sig = core.stocks_signature()
         if force or sig != self._sig:
+            if self._sig and self._sig[0] != sig[0]:
+                self.list.clearSelection()
+                self._icons.clear()
             self._sig = sig
             selected = set(it.data(QtCore.Qt.UserRole) for it in self.list.selectedItems())
             self.list.clear()
-            for s in core.list_stocks():
-                it = QtWidgets.QListWidgetItem(self._icon(s), "%s%s\n%s" % (
-                    s.name, {"animation": "（動き）", "material": "（マテリアル）"}.get(s.meta.get("kind"), ""),
-                    datetime.datetime.fromtimestamp(s.created).strftime("%m/%d %H:%M")))
+            for s in core.list_stocks(sig, force):
+                it = QtWidgets.QListWidgetItem(s.name)
+                it.setData(QtCore.Qt.DecorationRole, self._icon(s))
+                meta = [APP_BADGE.get(s.app, (s.app or "",))[0], KIND_LABEL.get(s.meta.get("kind"), ""),
+                        datetime.datetime.fromtimestamp(s.created).strftime("%m/%d %H:%M")]
+                it.setData(ROLE_META, "  ".join(x for x in meta if x))
+                it.setData(ROLE_APP, s.app or "")
                 it.setData(QtCore.Qt.UserRole, s.id)
                 it.setToolTip(s.tooltip())
-                it.setTextAlignment(QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop)
                 self.list.addItem(it)
                 if s.id in selected:
                     it.setSelected(True)
-        cur = self.target.currentData()
-        sessions = core.list_sessions()
-        ids = [s["id"] for s in sessions]
-        if ids != [self.target.itemData(i) for i in range(self.target.count()) if self.target.itemData(i)] \
-                or not self.target.count():
-            self.target.clear()
-            for s in sessions:
-                self.target.addItem(core.session_display(s), s["id"])
-            if not sessions:
-                self.target.addItem("（起動中の他のアプリがありません）", None)
-            if cur in ids:
-                self.target.setCurrentIndex(ids.index(cur))
-        else:
-            for i, s in enumerate(sessions):
-                self.target.setItemText(i, core.session_display(s))
-        self.status.setText("保存先: %s" % core.stock_root())
+            self._apply_search()
+        self._update_count()
 
     # ---------- 操作
     def _selected(self, fallback_latest=False):
+        if self._sig and self._sig[0] != core.stock_root():
+            self.refresh(True)
+            core.notify("保存先が変わりました。ストックを選び直してください。", error=True)
+            return []
         out = [core.get_stock(it.data(QtCore.Qt.UserRole)) for it in self.list.selectedItems()]
         out = [s for s in out if s]
         if not out and fallback_latest:
@@ -450,18 +578,6 @@ class StockPasteWindow(QtWidgets.QWidget):
                 core.notify("貼り付けるものが選ばれていません", error=True)
                 return
             core.paste_stock(st[0], include=paths)
-
-    def _send_to(self, sid):
-        stocks = self._selected(True)
-        if not sid or not stocks:
-            core.notify("送信先またはストックがありません", error=True)
-            return
-        for s in stocks:
-            core.send_stock(s, sid, bool(core.opt("namespace")))
-        core.notify("送信しました")
-
-    def on_send(self):
-        self._send_to(self.target.currentData())
 
     def on_rename(self):
         st = self._selected()
@@ -499,9 +615,7 @@ class StockPasteWindow(QtWidgets.QWidget):
                 "半角英数字だけのフォルダ（例: D:\\stock_paste_usd）を選んでください。\n\n%s" % d)
             return
         if d:
-            core.remove_heartbeat()
             core.set_stock_root(os.path.normpath(d))
-            core.write_heartbeat()
             self._icons.clear()
             self.refresh(True)
 
@@ -518,10 +632,6 @@ class StockPasteWindow(QtWidgets.QWidget):
         else:
             m.addAction("ペースト", self.on_paste)
             m.addAction("一部ペースト...", self.on_partial_paste)
-        sub = m.addMenu("送信")
-        for s in core.list_sessions():
-            sub.addAction(core.session_display(s), lambda sid=s["id"]: self._send_to(sid))
-        sub.setEnabled(not sub.isEmpty())
         m.addSeparator()
         m.addAction("名前変更...", self.on_rename)
         m.addAction("フォルダを開く", self.on_open_folder)

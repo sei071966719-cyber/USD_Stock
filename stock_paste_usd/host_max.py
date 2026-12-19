@@ -2,6 +2,7 @@
 """3ds Max アダプタ"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -10,6 +11,7 @@ import pymxs
 from pymxs import runtime as rt
 
 from . import core, usdkit
+from .matlang import dict_std, schema as matlang
 
 NAME = "max"
 MATERIAL_TARGETS = ["auto", "ai_standard_surface", "PhysicalMaterial", "OpenPBR_Material", "VRayMtl"]
@@ -55,6 +57,12 @@ _AISS = {
     "coat_weight": ("coat", "coat_shader"), "coat_roughness": ("coat_roughness", "coat_roughness_shader"),
     "emission_weight": ("emission", "emission_shader"), "emission_color": ("emission_color", "emission_color_shader"),
     "opacity": (None, "opacity_shader"),
+    # v4 で追加（v3.x では落ちていた。Maya の aiStandardSurface と同じ項目にそろえる）
+    "diffuse_roughness": ("diffuse_roughness", "diffuse_roughness_shader"),
+    "transmission_color": ("transmission_color", "transmission_color_shader"),
+    "coat_color": ("coat_color", "coat_color_shader"),
+    "sheen_weight": ("sheen", "sheen_shader"), "sheen_color": ("sheen_color", "sheen_color_shader"),
+    "sheen_roughness": ("sheen_roughness", "sheen_roughness_shader"),
 }
 # V-Ray の VRayMtl（V-Ray for 3ds Max）。光沢は brdf_useRoughness がオンならラフネス、オフならグロス
 _VRAY = {
@@ -125,6 +133,107 @@ def set_time_range(start, end, tcps):
 
 
 _BEFORE_ANIM = [False]
+
+_CTRL_MS = r'''
+fn spuCtrlSpline nm pts closed col = (
+  local s = splineShape name:nm
+  addNewSpline s
+  for p in pts do addKnot s 1 #corner #line p
+  if closed then close s 1
+  updateShape s
+  s.wirecolor = col
+  s.render_renderable = false
+  s
+)
+-- ボーンの動きをシェイプに移し、ボーンをその子にする（シェイプを回すとボーンが回る。ボーンのワールドの動きは同じ）
+fn spuCtrlTakeOver s b = (
+  with animate off (
+    s.parent = b.parent
+    s.transform = b.transform
+    s.controller = copy b.controller
+    b.parent = s
+    -- 新しいコントローラーを割り当てても Max はキーを引き継ぐので、キーを消してから原点に置く
+    deleteKeys b.controller #allKeys
+    b.transform = s.transform
+  )
+  ok
+)
+'''
+
+
+def apply_controls(data, new, o):
+    """焼き込んだリグのコントローラー: Maya のカーブの形をスプラインにして、ボーンを動かすコントローラーにする。
+    ボーンのキー（Transform のコントローラー）をスプラインへ移し、ボーンはスプラインの子（ローカルは原点）にする
+    （スプラインを選んで回せばボーンが回る。ボーン・スキンのワールドの動きは変わらない）"""
+    from . import controls as ctl
+    rt.execute(_CTRL_MS)
+    roots = [rt.getNodeByName(n) for n in new]
+    nodes = []
+
+    def walk(n):
+        nodes.append(n)
+        for c in n.children:
+            walk(c)
+
+    for r in roots:
+        if r is not None:
+            walk(r)
+    skinned = [n for n in nodes if any(str(rt.classOf(m)) == "Skin" for m in n.modifiers)]
+    bones = [n for n in nodes if str(rt.superClassOf(n)) == "helper" or str(rt.classOf(n)) == "BoneGeometry"]
+    bind = {}
+    for b in bones:
+        for m in skinned:
+            try:
+                tm = rt.skinUtils.GetBoneBindTM(m, b)
+            except Exception:
+                tm = None
+            if tm is not None:
+                bind[b.name] = (b, tm)
+                break
+    # 対応を求めるのはスキンのバインドが取れたボーンだけ（ほかは今の姿勢で、バインドとは違う）
+    rest = {n: (tm.row4.x, tm.row4.y, tm.row4.z) for n, (b, tm) in bind.items()}
+    for b in bones:
+        if b.name not in bind:
+            # スキンに使われないボーン: 親のバインド × 今の親からの相対（キーの無いボーンはバインドと同じ）
+            p = b.parent
+            if p is not None and p.name in bind:
+                bind[b.name] = (b, b.transform * rt.inverse(p.transform) * bind[p.name][1])
+            else:
+                bind[b.name] = (b, b.transform)
+    m = ctl.space_map(data, rest)
+    if m is None:
+        core.log("コントローラー: ボーンの対応が取れません")
+        return 0
+    f, err, npts = m
+    core.log("コントローラー: ストック → 3ds Max の空間（ボーン %d 本で合わせた誤差 %.4g）" % (npts, err))
+    n_done = 0
+    # 1 本のボーンを複数のコントローラーが動かす（IK と FK の手首など）ときは、1 つのスプラインにまとめる
+    by_bone = {}
+    for c in data["controls"]:
+        bn = ctl.bone_for(c, list(bind))
+        if bn is not None:
+            by_bone.setdefault(bn, []).append(c)
+    for bn, cs in by_bone.items():
+        b, tm = bind[bn]
+        inv = rt.inverse(tm)
+        made = []
+        for c in cs:
+            col = tuple(int(round(v * 255)) for v in ctl.color(c))
+            for crv in c["curves"]:
+                pts = [rt.Point3(*f(p)) * inv for p in crv["poly"]]
+                closed = bool(crv.get("periodic"))
+                if closed and len(pts) > 1 and rt.distance(pts[0], pts[-1]) < 1e-6:
+                    pts = pts[:-1]
+                made.append(rt.spuCtrlSpline(mx_str(cs[0]["name"]), pts, closed, rt.color(*col)))
+        if not made:
+            continue
+        s = made[0]
+        for extra in made[1:]:               # カーブが複数: 1 つのスプラインにまとめる
+            rt.addAndWeld(s, extra, -1.0)
+        # スプラインの点はボーンのバインドの空間 → スプラインを置いてからボーンの動きを移す
+        rt.spuCtrlTakeOver(s, b)
+        n_done += len(cs)
+    return n_done
 
 
 def mx_str(s):
@@ -241,6 +350,8 @@ def _trace(tm, depth=0):
                     T["scale"] = [co.U_Tiling, co.V_Tiling]
                 if (co.U_Offset, co.V_Offset) != (0.0, 0.0):
                     T["offset"] = [co.U_Offset, co.V_Offset]
+                if abs(float(co.W_Angle)) > 1e-6:
+                    T["rot"] = float(co.W_Angle)
             except Exception:
                 pass
         return T
@@ -295,6 +406,318 @@ def _trace(tm, depth=0):
     return None
 
 
+# --------------------------------------------------------------------------------------
+# ノード層（共通言語 v2 graph）: Max のマップ ↔ 語彙
+#   辞書: RGB_Multiply = multiply / Mix = mix / Output（反転だけ）= invert / CompositeTexturemap = spu:layer
+#   それ以外（Color Correction・Gradient Ramp・Noise など）は spu:bake にして、ストック時に renderMap で焼く
+#   （renderMap は作業色空間のリニア値の EXR を書く。2026-12-16 実測: sRGB の画像 → ACEScg のリニア値と平均 0.010 の差）
+# --------------------------------------------------------------------------------------
+# Composite の blendMode の番号（2026-12-16 実測: 下 (0.6,0.4,0.2)・上 (0.5,0.25,0.8) を重ねた結果。
+#   _test\matrix\material_v2_graph.md）。25 以上は Max が落ちる（範囲外）
+_COMP_MODE = {0: "over", 2: "add", 3: "subtract", 4: "darken", 5: "multiply", 8: "lighten", 9: "screen", 19: "difference"}
+_COMP_MODE_W = {v: k for k, v in _COMP_MODE.items()}
+_IMAGE_CLASSES = ("Bitmaptexture", "MultiTile", "ai_image", "MultiOutputChannelTexmapToTexmap", "OSLMap", "VRayBitmap",
+                  "CoronaBitmap")
+
+
+def _out_plain(tm):
+    """Output 系の設定が「そのまま」か（反転だけは許す）"""
+    o = _get(tm, "output")
+    if o is None:
+        return True
+    try:
+        return (abs(float(o.RGB_Level) - 1.0) < 1e-6 and abs(float(o.RGB_Offset)) < 1e-6
+                and abs(float(o.Output_Amount) - 1.0) < 1e-6 and not bool(_get(o, "useRGBcurve", False)))
+    except Exception:
+        return True
+
+
+def _max_color_or_map(tm, mp, en, col):
+    m = _get(tm, mp)
+    if m is not None and _get(tm, en, True):
+        return _max_graph(m)
+    c = _color(_get(tm, col))
+    return c if c is not None else 0.0
+
+
+def _max_graph(tm, depth=0):
+    """マップ → 語彙の木"""
+    if tm is None:
+        return None
+    if depth > 16:
+        return {"type": "spu:bake", "source": "max:深すぎる"}
+    c = _cls(tm)
+    if c in _IMAGE_CLASSES:
+        T = _trace(tm)
+        return {"type": "image", "tex": T} if T else {"type": "spu:bake", "source": "max:" + c}
+    if c == "Output":
+        if not _out_plain(tm):
+            return {"type": "spu:bake", "source": "max:Output"}
+        g = _max_graph(_get(tm, "map1"), depth + 1)
+        try:
+            if tm.output.invert:
+                g = {"type": "invert", "in": g}
+        except Exception:
+            pass
+        return g
+    if c == "RGB_Multiply" and _out_plain(tm):
+        return {"type": "multiply", "in1": _max_color_or_map(tm, "map1", "map1Enabled", "color1"),
+                "in2": _max_color_or_map(tm, "map2", "map2Enabled", "color2")}
+    if c == "Mix" and _out_plain(tm) and not _get(tm, "useCurve", False):
+        mk = _get(tm, "Mask")
+        mix = _max_graph(mk, depth + 1) if (mk is not None and _get(tm, "maskEnabled", True)) else \
+            float(_get(tm, "mixAmount", 0.0)) / 100.0
+        return {"type": "mix", "bg": _max_color_or_map(tm, "map1", "map1Enabled", "color1"),
+                "fg": _max_color_or_map(tm, "map2", "map2Enabled", "color2"), "mix": mix}
+    if c == "CompositeTexturemap":
+        maps = list(_get(tm, "mapList") or [])
+        modes = list(_get(tm, "blendMode") or [])
+        ops = list(_get(tm, "opacity") or [])
+        masks = list(_get(tm, "Mask") or [])
+        ens = list(_get(tm, "mapEnabled") or [])
+        mens = list(_get(tm, "maskEnabled") or [])
+        layers = []
+        for i, mp in enumerate(maps):
+            if mp is None or (i < len(ens) and not ens[i]):
+                continue
+            mode = _COMP_MODE.get(int(modes[i]) if i < len(modes) else 0)
+            if mode is None:
+                return {"type": "spu:bake", "source": "max:Composite(%s)" % (modes[i] if i < len(modes) else "?")}
+            a = float(ops[i]) / 100.0 if i < len(ops) else 1.0
+            mk = masks[i] if i < len(masks) else None
+            if mk is not None and (i >= len(mens) or mens[i]):
+                mg = _max_graph(mk, depth + 1)
+                a = mg if a == 1.0 else {"type": "multiply", "in1": mg, "in2": a}
+            layers.append({"in": _max_graph(mp, depth + 1), "alpha": a, "mode": mode})
+        return {"type": "spu:layer", "layers": layers}
+    return {"type": "spu:bake", "source": "max:" + c}
+
+
+def _bake_map(tm, name):
+    """マップを UV 空間で 1 枚に焼く（renderMap → EXR。作業色空間のリニア値）"""
+    d = os.path.join(core.temp_dir(), "bake")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "%s_%d.exr" % (core.sanitize(name), int(time.time() * 1000) % 100000000))
+    try:
+        bm = rt.renderMap(tm, size=rt.point2(1024, 1024), fileName=path, filter=True, display=False)
+        rt.save(bm)
+        rt.close(bm)
+    except Exception as e:
+        core.log("焼けません %s: %s" % (name, e))
+        return None
+    return {"file": path.replace("\\", "/"), "cs": working_space(), "ch": "rgb", "baked": True} \
+        if os.path.isfile(path) else None
+
+
+def _graph_for(m, tm, key, is_color, P):
+    from .matlang import graph as G
+    try:
+        g = G.simplify(_max_graph(tm))
+    except Exception as e:
+        core.log("マップを読めません %s.%s: %s" % (m.name, key, e))
+        return
+    if not G.is_node(g) or G.is_trivial(g):
+        return
+    P["node"] = g
+    T = _bake_map(tm, "%s_%s" % (m.name, key))
+    if T:
+        if not is_color:
+            T["ch"] = "r"
+        P["tex"] = T
+        if G.has_untranslatable(g):
+            core.log("訳せないマップ（%s）を焼きました: %s.%s" % (", ".join(sorted(set(
+                x.get("source", "") for x in G.walk(g) if x["type"] == "spu:bake"))), m.name, key))
+    elif G.has_untranslatable(g):
+        core.notify("訳せないマップを焼けませんでした（ほかのツールでは近い値になります）: %s.%s" % (m.name, key), error=True)
+
+
+_GRAPH_APPDATA = 7319       # 焼いた画像のマップに付ける「元のノード層」（JSON）の AppData 番号
+
+
+def _tag_graph(tm, g):
+    try:
+        rt.setAppData(tm, _GRAPH_APPDATA, json.dumps(g, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _tagged_graph(tm):
+    try:
+        s = rt.getAppData(tm, _GRAPH_APPDATA)
+        return json.loads(s) if s else None
+    except Exception:
+        return None
+
+
+def _graph_untranslatable(g):
+    from .matlang import graph as G
+    return G.has_untranslatable(g)
+
+
+class _MaxGraph(object):
+    """語彙の木 → Max のマップ。組めないものは LookupError（焼いた画像のまま）"""
+
+    def __init__(self, builder):
+        self.b = builder
+
+    @staticmethod
+    def _col(v):
+        v = [float(x) for x in v][:3] if isinstance(v, (list, tuple)) else [float(v)] * 3
+        return rt.Color(v[0] * 255.0, v[1] * 255.0, v[2] * 255.0)
+
+    def _slot(self, tm, mp, col, x):
+        y = self.build(x)
+        if isinstance(y, (int, float, list, tuple)):
+            setattr(tm, col, self._col(y))
+        elif y is not None:
+            setattr(tm, mp, y)
+
+    def build(self, g):
+        from .matlang import graph as G
+        if not G.is_node(g):
+            return g
+        if g.get("space") and g["space"] != working_space():
+            raise LookupError("色空間 %s" % g["space"])
+        t = g["type"]
+        if t == "constant":
+            return g.get("value", 0.0)
+        if t == "image":
+            T = g["tex"]
+            if (T.get("ch") or "rgb") not in ("rgb", "a"):
+                raise LookupError("チャンネル %s" % T.get("ch"))
+            return self.b.texmap(T, data=(T.get("cs") or "") == "raw")
+        if t == "invert":
+            x = self.build(g.get("in", 0.0))
+            if isinstance(x, (int, float, list, tuple)) or g.get("amount", 1.0) != 1.0:
+                raise LookupError("invert")
+            return self.b._invert(x)
+        if t == "multiply":
+            tm = rt.RGB_Multiply()
+            self._slot(tm, "map1", "color1", g.get("in1", 0.0))
+            self._slot(tm, "map2", "color2", g.get("in2", 1.0))
+            return tm
+        if t == "mix":
+            tm = rt.Mix()
+            self._slot(tm, "map1", "color1", g.get("bg", 0.0))
+            self._slot(tm, "map2", "color2", g.get("fg", 0.0))
+            mx = self.build(g.get("mix", 0.0))
+            if isinstance(mx, (int, float)):
+                tm.mixAmount = float(mx) * 100.0
+            elif isinstance(mx, (list, tuple)):
+                tm.mixAmount = float(mx[0]) * 100.0
+            else:
+                tm.Mask = mx
+            return tm
+        if t == "spu:layer":
+            maps, modes, ops, masks = [], [], [], []
+            for L in g.get("layers") or []:
+                mode = _COMP_MODE_W.get(L.get("mode", "over"))
+                if mode is None:
+                    raise LookupError("重ね方 %s" % L.get("mode"))
+                x = self.build(L.get("in", 0.0))
+                if isinstance(x, (int, float, list, tuple)):
+                    c = rt.RGB_Multiply()
+                    c.color1, c.color2 = self._col(x), rt.Color(255, 255, 255)
+                    x = c
+                a = self.build(L.get("alpha", 1.0))
+                maps.append(x)
+                modes.append(mode)
+                if isinstance(a, (int, float, list, tuple)):
+                    ops.append(float(a[0] if isinstance(a, (list, tuple)) else a) * 100.0)
+                    masks.append(None)
+                else:
+                    ops.append(100.0)
+                    masks.append(a)
+            tm = rt.CompositeTexturemap()
+            tm.mapList = maps
+            tm.blendMode = modes
+            tm.opacity = ops
+            if any(k is not None for k in masks):
+                tm.Mask = masks
+            return tm
+        raise LookupError(t)
+
+
+# --------------------------------------------------------------------------------------
+# 共通言語 v2 の、v1 の 19 項目に無いパラメータ
+#   OpenPBR_Material（Max 2026）: v2 と同じ名前、マップは <名前>_map。長さはシーン単位、薄膜は µm（OpenPBR）
+#   ai_standard_surface: Standard Surface の名前（matlang.dict_std。IOR は小文字 coat_ior / thin_film_ior）、マップは <名前>_shader
+#   PhysicalMaterial: 定義（sss_depth など）が違うため v4.0 では扱わない（OpenPBR_Material で組むようにする: _target_for）
+# --------------------------------------------------------------------------------------
+def _opbr_nits_per_unit():
+    """OpenPBR_Material の emission_luminance で「画素値 1.0」になる nits。
+    Arnold では 477.7（実測 2026-12-16、matlang.units.MAX_OPENPBR_ARNOLD_NITS_PER_UNIT）。
+    ほかのレンダラーは未測定なので OpenPBR の基準（1000）のまま"""
+    try:
+        if "arnold" in str(rt.classOf(rt.renderers.current)).lower():
+            return matlang.units.MAX_OPENPBR_ARNOLD_NITS_PER_UNIT
+    except Exception:
+        pass
+    return matlang.units.DISPLAY_NITS_PER_UNIT
+
+
+def _v2_only_names():
+    return [n for n in matlang.NAMES if n not in matlang.V2_RENAME and n not in matlang.V1_NAMES]
+
+
+def _aiss_prop(std_name):
+    return std_name.lower()
+
+
+def _read_prop(m, prop, kind, mprop):
+    v = _get(m, prop)
+    if v is None:
+        return None
+    if kind == "c":
+        v = _color(v)
+        if v is None:
+            return None
+    elif kind == "b":
+        v = bool(v)
+    else:
+        try:
+            v = float(v)
+        except Exception:
+            return None
+    T = None
+    tm = _get(m, mprop) if mprop else None
+    if tm is not None and kind != "b":
+        T = _trace(tm)
+        if T and kind != "c":
+            T.setdefault("ch", "r")
+    return v, T
+
+
+def _extract_v2_extra(m, c):
+    mpu = up_and_mpu()[1]
+    if c == "OpenPBR_Material":
+        out = {}
+        for n in _v2_only_names():
+            r = _read_prop(m, n, matlang.KIND[n], n + "_map")
+            if r is None:
+                continue
+            v, T = r
+            if n in matlang.units.LENGTH_PARAMS:
+                v = matlang.units.to_canonical_length(v, mpu)
+            out[n] = dict({"value": v}, **({"tex": T} if T else {}))
+        return out
+    if c == "ai_standard_surface":
+        kinds = {s: matlang.KIND[v2] for v2, s, _ in dict_std.STD_EXTRA}
+        return dict_std.read_std(lambda s: _read_prop(m, _aiss_prop(s), kinds[s], _aiss_prop(s) + "_shader"), mpu)
+    return {}
+
+
+def _uses_v2_only(cm):
+    """v1 の 19 項目に無いローブ（SSS・薄膜・異方性・透過の深さ）を使っているか"""
+    ex = matlang.extras(cm)
+    for w in ("subsurface_weight", "thin_film_weight", "specular_roughness_anisotropy", "transmission_depth",
+              "coat_roughness_anisotropy"):
+        P = ex.get(w) or {}
+        if P.get("tex") or float(P.get("value") or 0.0) > 0:
+            return True
+    return False
+
+
 def extract_material(m):
     c = _cls(m)
     entry = TABLES.get(c)
@@ -330,7 +753,7 @@ def extract_material(m):
                             val = 1.0 - val
                         if key == "emission_weight" and c == "OpenPBR_Material":
                             lum = _get(m, "emission_luminance")
-                            val = val * (float(lum) / 1000.0 if lum is not None else 1.0)
+                            val = val * (float(lum) / _opbr_nits_per_unit() if lum is not None else 1.0)
                         P["value"] = val
                     except Exception:
                         pass
@@ -341,8 +764,17 @@ def extract_material(m):
                 if not is_color:
                     T.setdefault("ch", "r")
                 P["tex"] = T
+            if _cls(tm) not in _IMAGE_CLASSES:
+                _graph_for(m, tm, key, is_color, P)        # 加工つき: ノード層＋焼いた画像
+            elif T and _tagged_graph(tm):
+                P["node"] = _tagged_graph(tm)               # 組めずに焼いた画像を使っていたもの: 元の木を受け渡す
+                T["baked"] = True
         if P:
             cm[key] = P
+    try:
+        cm.update(_extract_v2_extra(m, c))
+    except Exception as e:
+        core.log("共通言語 v2 の追加パラメータを読めません %s: %s" % (m.name, e))
     if c == "VRayMtl":
         usdkit.vray_read_fix(cm, bool(_get(m, "brdf_useRoughness", False)), bool(_get(m, "reflection_lockIOR", True)),
                              _get(m, "refraction_ior", None), _get(m, "selfIllumination_multiplier", 1.0))
@@ -376,11 +808,14 @@ def _bump(bm, amount, cm, force_normal=False):
     if not T:
         return
     T["cs"] = "raw"
+    # 0 も値として使う（`or` で 1 に戻すと、強さ 0 で切ったバンプ・法線が復活する。外部レビュー 2026-12-17 No.8 で再現）
     if c == "ai_bump2d":
-        amount = float(_get(bm, "bump_height", 1.0) or 1.0)
+        v = _get(bm, "bump_height", None)
+        amount = 1.0 if v is None else float(v)
     if c in ("Normal_Bump", "VRayNormalMap", "ai_normal_map", "RS_Normal_Map") or (force_normal and c != "ai_bump2d"):
         T["ch"] = "rgb"
-        st = _get(bm, "mult_spin", None) or _get(bm, "normal_map_multiplier", None) or _get(bm, "strength", 1.0) or 1.0
+        st = next((v for v in (_get(bm, "mult_spin", None), _get(bm, "normal_map_multiplier", None),
+                               _get(bm, "strength", None)) if v is not None), 1.0)
         cm["normal"] = {"tex": T, "strength": float(st) * amount,
                         "flip_y": bool(_get(bm, "flipgreen", False) or _get(bm, "flip_green", False) or _get(bm, "invert_y", False))}
     else:
@@ -479,7 +914,21 @@ def _cam_lens(c, res, pa, mpu):
         on = False
     if not on:
         near, far = 0.01 / mpu, 100000.0 / mpu
-    return {"focal": f_, "hap": hap, "vap": vap, "hoff": hoff, "voff": voff, "near": near * mpu, "far": far * mpu}
+    out = {"focal": f_, "hap": hap, "vap": vap, "hoff": hoff, "voff": voff, "near": near * mpu, "far": far * mpu}
+    if _is_ortho(c):
+        # 正投影（標準カメラ）: 見える幅 = 2 × ターゲット距離 × tan(FOV/2)（システム単位）→ ワールドの mm（track の約束）
+        # Free カメラはノードの targetDistance が undefined（実測 Max 2026）。baseObject なら Free / Target 両方で読める
+        w_m = 2.0 * float(c.baseObject.targetDistance) * math.tan(math.radians(float(c.fov)) / 2.0) * mpu
+        aspect = res[0] * pa / float(res[1] or 1)
+        out.update(hap=w_m * 1000.0, vap=w_m / aspect * 1000.0, hoff=0.0, voff=0.0)
+    return out
+
+
+def _is_ortho(c):
+    try:
+        return str(rt.classOf(c)) != "Physical" and bool(c.orthoProjection)
+    except Exception:
+        return False
 
 
 def _write_track(path, o, nodes, cams, locs):
@@ -490,15 +939,14 @@ def _write_track(path, o, nodes, cams, locs):
     from . import track
     res = [int(rt.renderWidth), int(rt.renderHeight)]
     pa = float(rt.renderPixelAspect or 1.0)
-    from pxr import Usd, UsdGeom
+    from pxr import Usd
+    # 値は Max のシステム単位 → メートル（mpu0）で渡す。Max の USD 書き出しは単位を変換してジオメトリを書くので、
+    # ステージの単位に合わせる変換は track.write_track がする
     up, mpu0 = up_and_mpu()
-    create, mpu = None, mpu0
+    create = None
     if os.path.isfile(path) and os.path.getsize(path) > 0:
         try:
-            st = Usd.Stage.Open(path)
-            if UsdGeom.StageHasAuthoredMetersPerUnit(st):
-                mpu = UsdGeom.GetStageMetersPerUnit(st)
-            del st
+            Usd.Stage.Open(path)
         except Exception:
             create = ("Z", mpu0)
     else:
@@ -521,7 +969,8 @@ def _write_track(path, o, nodes, cams, locs):
             chain.insert(0, str(p.name))
             p = p.parent
         items.append({"kind": "camera" if rt.superClassOf(n) == rt.camera else "locator", "chain": chain, "order": "XYZ",
-                      "samples": [], "res": res, "pa": pa, "node": n})
+                      "samples": [], "res": res, "pa": pa, "node": n,
+                      "ortho": rt.superClassOf(n) == rt.camera and _is_ortho(n)})
     for f in frames:
         with pymxs.attime(f):
             for it in items:
@@ -1093,7 +1542,6 @@ def _restore_light(l, name):
 
 
 def create_lights(ls, o, new, node_of):
-    from . import lights
     target = _light_target()
     up, mpu = up_and_mpu()
     made, skipped = [], []
@@ -1102,7 +1550,7 @@ def create_lights(ls, o, new, node_of):
         try:
             nat = l.get("native") or {}
             n = None
-            pre, scale = None, None
+            pre = None
             if nat.get("app") == "max" and o.get("native_materials", True):
                 n = _restore_light(l, name)
                 if n is not None:
@@ -1166,7 +1614,6 @@ def _hdr_map(path):
 
 
 def _ai_common(n, l):
-    from . import lights
     # MAXtoA は useColor がオンだと Kelvin を無視する。色温度があるときは useColor をオフにして色は filter（常に掛かる）に入れる
     if l.get("temperature"):
         _setp(n, "useColor", False)
@@ -1304,8 +1751,6 @@ def _dome_background(l):
     """MAXtoA の Skydome はカメラに映らない（背景は 3ds Max の環境マップから取る。実測）。
     カメラに見える Dome は、同じ HDRI を環境マップ（背景）にも入れ、環境マップの照明（env_ibl_enable）は切る
     （照明は Skydome だけ。二重にならない）。向き: Skydome の上の軸まわりの回転を U のずらしで合わせる"""
-    import math
-    from . import lights
     try:
         im = _env_bitmap(l)
         rt.environmentMap = im
@@ -1633,6 +2078,8 @@ class _Builder(object):
                 bt.coords.U_Tiling, bt.coords.V_Tiling = T["scale"][0], T["scale"][1]
             if T.get("offset"):
                 bt.coords.U_Offset, bt.coords.V_Offset = T["offset"][0], T["offset"][1]
+            if T.get("rot"):
+                bt.coords.W_Angle = float(T["rot"])     # 度。Maya の rotateUV / Blender の Mapping と同じく角度だけ渡す
         except Exception:
             pass
         if T.get("ch") == "a":
@@ -1654,8 +2101,8 @@ class _Builder(object):
                 m.opacity = rt.Color(v * 255.0, v * 255.0, v * 255.0)
             except Exception:
                 pass
-        if op.get("tex"):
-            m.thin_walled = False
+        if op.get("tex") and "geometry_thin_walled" not in matlang.extras(cm):
+            m.thin_walled = False           # 元の指定が無いときだけ（v2 で thin_walled が来ていればそれを使う）
         ew = (cm.get("emission_weight") or {}).get("value")
         if ew is not None:
             try:
@@ -1793,7 +2240,9 @@ class _Builder(object):
     def texmap(self, T, data=False):
         path = (T.get("file") or "").replace("/", "\\")
         token = T.get("cs") or ("raw" if data else "srgb_texture")
-        key = (path, token, T.get("ch") == "a", bool(T.get("invert")))
+        # UV 変換もキーに入れる（同じ画像を変換なしで使う別のマテリアルのマップを使い回さないように。v4 で修正）
+        key = (path, token, T.get("ch") == "a", bool(T.get("invert")), tuple(T.get("scale") or (1, 1)),
+               tuple(T.get("offset") or (0, 0)), float(T.get("rot") or 0))
         if key in self.maps:
             return self.maps[key]
         tm = None
@@ -1829,6 +2278,51 @@ class _Builder(object):
         self.maps[key] = tm
         return tm
 
+    def _v2_extra(self, m, cm, target):
+        """_extract_v2_extra の逆"""
+        ex = matlang.extras(cm)
+        if not ex:
+            return
+        mpu = up_and_mpu()[1]
+        items = []          # (プロパティ, マップのプロパティ, 値, テクスチャ, 種類)
+        if target == "OpenPBR_Material":
+            for n, P in ex.items():
+                v = P.get("value")
+                if v is not None and n in matlang.units.LENGTH_PARAMS:
+                    v = matlang.units.from_canonical_length(v, mpu)
+                items.append((n, n + "_map", v, P.get("tex"), matlang.KIND[n]))
+        elif target == "ai_standard_surface":
+            kinds = {s: matlang.KIND[v2] for v2, s, _ in dict_std.STD_EXTRA}
+            for s, v, T in dict_std.write_std(ex, mpu):
+                p = _aiss_prop(s)
+                items.append((p, p + "_shader", v, T, kinds[s]))
+        else:
+            if _uses_v2_only(cm):
+                core.log("%s には SSS・薄膜・異方性などを入れていません（%s）。OpenPBR を選ぶと入ります" % (target, m.name))
+            return
+        for prop, mprop, v, T, kind in items:
+            if _get(m, prop) is None:
+                continue
+            if v is not None:
+                try:
+                    if kind == "c":
+                        cur = _get(m, prop)
+                        if _cls(cur) == "Color":
+                            setattr(m, prop, rt.Color(v[0] * 255.0, v[1] * 255.0, v[2] * 255.0))
+                        else:
+                            setattr(m, prop, rt.Point4(v[0], v[1], v[2], 1.0))
+                    else:
+                        setattr(m, prop, bool(v) if kind == "b" else float(v))
+                except Exception:
+                    pass
+            if T and kind != "b":
+                try:
+                    setattr(m, mprop, self.texmap(T, data=kind != "c"))
+                    if target == "ai_standard_surface":
+                        setattr(m, mprop.replace("_shader", "_connected"), True)
+                except Exception as e:
+                    core.log("マップを設定できません %s.%s: %s" % (m.name, mprop, e))
+
     def build(self, cm, target):
         table = TABLES[target][0]
         self.target = target
@@ -1862,18 +2356,35 @@ class _Builder(object):
                             setattr(m, prop, rt.Point4(v[0], v[1], v[2], 1.0))
                     else:
                         if key == "emission_weight" and target == "OpenPBR_Material":
-                            m.emission_luminance = 1000.0
+                            m.emission_luminance = _opbr_nits_per_unit()     # weight 1.0 が画素値 1.0 になる明るさ
                         setattr(m, prop, float(v))
                 except Exception:
                     pass
             T = P.get("tex")
             if T and mprop:
                 try:
-                    setattr(m, mprop, self.texmap(T, data=not is_color))
+                    tm = self.texmap(T, data=not is_color)
+                    g = P.get("node")
+                    if isinstance(g, dict):
+                        built = None
+                        if not _graph_untranslatable(g):
+                            try:
+                                built = _MaxGraph(self).build(g)       # ノード層を組み直せれば、焼いた画像の代わりに使う
+                            except Exception as e:
+                                core.log("ノード層を組めません（焼いた画像を使います）%s.%s: %s" % (m.name, key, e))
+                        if built is not None and not isinstance(built, (int, float, list, tuple)):
+                            tm = built
+                        else:
+                            _tag_graph(tm, g)       # 焼いた画像に元の木を付けておく（次のストックで受け渡す）
+                    setattr(m, mprop, tm)
                     if target == "ai_standard_surface":
                         setattr(m, mprop.replace("_shader", "_connected"), True)
                 except Exception as e:
                     core.log("マップを設定できません %s.%s: %s" % (m.name, mprop, e))
+        try:
+            self._v2_extra(m, cm, target)
+        except Exception as e:
+            core.log("共通言語 v2 の追加パラメータを入れられません %s: %s" % (m.name, e))
         if target == "ai_standard_surface":
             self._finish_arnold(m, cm)
             return m
@@ -1984,6 +2495,9 @@ def _target_for(cm, pref):
     if cm.get("source_type") == "VRayMtl" and _get(rt, "VRayMtl") is not None:
         return "VRayMtl"
     if (cm.get("model") == "openpbr" or cm.get("source_type") == "openPBRSurface") and _get(rt, "OpenPBR_Material") is not None:
+        return "OpenPBR_Material"
+    if _uses_v2_only(cm) and _get(rt, "OpenPBR_Material") is not None:
+        # v4: Physical Material に無い（定義が違う）SSS・薄膜・異方性を使うマテリアルは OpenPBR で組む（意味を落とさない）
         return "OpenPBR_Material"
     return "PhysicalMaterial"
 
@@ -2398,6 +2912,15 @@ def import_usd(path, mats, o):
         except Exception as e:
             import traceback
             core.log("ライトを作れません: %s\n%s" % (e, traceback.format_exc()))
+    try:
+        new = _fix_ortho_cameras(path, new)
+    except Exception as e:
+        core.log("正投影のカメラを直せません: %s" % e)
+    if o.get("animation") and core.opt("point_cache") is not False:
+        try:
+            _attach_point_caches(path, new, o)
+        except Exception as e:
+            core.log("頂点アニメーションを付けられません: %s" % e)
     layer, prefix = None, ""
     if o.get("namespace"):
         ns = core.sanitize(o["namespace"])
@@ -2427,6 +2950,155 @@ def import_usd(path, mats, o):
     _LAST_PASTE = [rt.getHandleByAnim(x) for x in new]
     rt.redrawViews()
     return [x.name for x in new if x.parent is None]
+
+
+def _fix_ortho_cameras(path, new):
+    """Max の USD 読み込みは正投影のカメラを物理カメラ（透視、FOV 178° など壊れた値）にする。
+    USD の projection = orthographic のカメラを、同じ動き（コントローラー）の Free カメラの正投影に置き換える。
+    幅（track の hap = ワールドの mm）= 2 × ターゲット距離 × tan(FOV/2)（Max の FOV は横）なので、FOV 45° でターゲット距離を決める。
+    戻り値: 置き換え後のノードのリスト"""
+    import math
+    from . import track
+    tr = track.read_track(path, include_plain_xforms=False)
+    cams = {C["name"]: C for C in tr["cameras"] if C.get("ortho")}
+    if not cams:
+        return new
+    # Max の USD 読み込みは時間を秒で合わせる（24fps の 10 → 30fps の 12.5。実測）ので、幅のキーも同じにする
+    fr = float(rt.frameRate) / float(tr.get("tcps") or 24.0)
+    mpu = up_and_mpu()[1] or 0.0254
+    fov = 45.0
+    k = 2.0 * math.tan(math.radians(fov) / 2.0)
+    out, done = list(new), []
+    for x in list(new):
+        if rt.superClassOf(x) != rt.camera or str(x.name) not in cams:
+            continue
+        C = cams[str(x.name)]
+        c = rt.Freecamera()
+        c.name = x.name
+        c.parent = x.parent
+        c.controller = rt.copy(x.controller)            # 位置・回転の動き（キー）をそのまま
+        for ch in list(x.children):
+            ch.parent = c
+        c.orthoProjection = True
+        c.fov = fov
+        smps = C["samples"]
+        tds = [float(s["hap"]) / 1000.0 / mpu / k for s in smps]
+        if len(smps) > 1 and max(tds) - min(tds) > 1e-9 * max(tds):
+            with pymxs.animate(True):
+                for s, td in zip(smps, tds):
+                    with pymxs.attime(float(s["t"]) * fr):
+                        c.baseObject.targetDistance = td
+        else:
+            c.baseObject.targetDistance = tds[0]
+        h = rt.getHandleByAnim(x)
+        out = [y for y in out if rt.getHandleByAnim(y) != h] + [c]
+        rt.delete(x)
+        done.append(str(c.name))
+    if done:
+        core.log("正投影のカメラ（Free カメラ）: %s" % ", ".join(done))
+    return out
+
+
+PC2_MAX_VALUES = 30000000      # 頂点数 × フレーム数の上限（Unity の頂点キャッシュと同じ。PC2 は 12 バイト × この数）
+
+
+def _write_pc2(fn, frames, start, rate):
+    """PC2（Point Cache 2）: ヘッダ "POINTCACHE2\\0"・版 1・頂点数・開始フレーム・間隔・サンプル数、続けて float32 の xyz"""
+    import struct
+    n = len(frames[0])
+    tmp = fn + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(struct.pack("<12siiffi", b"POINTCACHE2\0", 1, n, float(start), float(rate), len(frames)))
+        for P in frames:
+            try:
+                import numpy as np
+                f.write(np.asarray(P, dtype="<f4").reshape(-1).tobytes())
+            except ImportError:
+                f.write(struct.pack("<%df" % (3 * n), *[c for p in P for c in p]))
+    os.replace(tmp, fn)
+
+
+def _attach_point_caches(path, new, o):
+    """頂点アニメーション（毎フレームの points）: Max の USD 読み込みは頂点アニメーションを読まない
+    （Autodesk のヘルプ「Import USD data」: Vertex animation ... aren't supported）。
+    USD の points を PC2 に書き、Point Cache 修飾子で付ける。PC2 はストックの隣（貼る先の軸・単位・fps ごと）に置く。
+    読み込まれたメッシュの頂点（オブジェクト空間）が USD の最初のサンプルと一致するものだけに付ける（順番が違えば壊れるため）"""
+    import uuid
+    from pxr import Usd, UsdGeom
+    stage = Usd.Stage.Open(path)
+    tcps = stage.GetTimeCodesPerSecond() or 24.0
+    fr = float(rt.frameRate) / float(tcps)     # Max の USD 読み込みは時間を秒で合わせる（_fix_ortho_cameras と同じ）
+    pcs = [p for p in stage.Traverse() if p.IsA(UsdGeom.Mesh) and UsdGeom.Mesh(p).GetPointsAttr().GetNumTimeSamples() > 1]
+    if not pcs:
+        return 0
+    stock = o.get("stock")
+    up, mpu = up_and_mpu()
+    out_dir = stock.path if stock is not None else core.temp_dir()
+    by_path = _nodes_by_path(new)
+    geo = [x for x in new if rt.superClassOf(x) == rt.GeometryClass and rt.canConvertTo(x, rt.TriMeshGeometry)]
+    used, done, skipped = set(), [], []
+
+    def obj_verts(x):
+        m = rt.snapshotAsMesh(x)
+        inv = rt.inverse(x.objectTransform)
+        return [rt.getVert(m, i) * inv for i in range(1, m.numverts + 1)]
+
+    def matches(x, P0):
+        try:
+            V = obj_verts(x)
+        except Exception:
+            return False
+        if len(V) != len(P0):
+            return False
+        sc = max(1e-6, max(abs(c) for p in P0 for c in p))
+        tol = 1e-4 * sc
+        step = max(1, len(V) // 200)
+        return all(abs(V[i].x - P0[i][0]) <= tol and abs(V[i].y - P0[i][1]) <= tol and abs(V[i].z - P0[i][2]) <= tol
+                   for i in range(0, len(V), step))
+
+    for prim in pcs:
+        attr = UsdGeom.Mesh(prim).GetPointsAttr()
+        ts = sorted(attr.GetTimeSamples())
+        P0 = attr.Get(ts[0])
+        cand = _node_by_usd_path(by_path, str(prim.GetPath()))
+        cands = ([cand] if cand is not None else []) + [x for x in geo if x is not cand]
+        node = None
+        with pymxs.attime(ts[0] * fr):
+            for x in cands:
+                h = rt.getHandleByAnim(x)
+                if h not in used and matches(x, P0):
+                    node = x
+                    used.add(h)
+                    break
+        if node is None:
+            skipped.append(prim.GetName())
+            continue
+        # Max のフレームの整数ごとに書く（開始・間隔が小数だと Point Cache の再生が少しずつずれる:
+        # 24fps のストックを 30fps に貼り、開始 1.25・間隔 1.25 で 30 フレーム目に 0.088 のずれ。整数なら全フレーム 0。実測 2026-12-17）
+        import math
+        f0, f1 = int(math.floor(ts[0] * fr + 1e-6)), int(math.ceil(ts[-1] * fr - 1e-6))
+        n = f1 - f0 + 1
+        if n * len(P0) > PC2_MAX_VALUES:
+            core.log("頂点アニメーションが大きすぎるので付けません: %s（%d 頂点 × %d フレーム）" % (prim.GetName(), len(P0), n))
+            continue
+        frames = [attr.Get((f0 + k) / fr) for k in range(n)]
+        key = re.sub(r"[^0-9A-Za-z_]", "_", str(prim.GetPath()).strip("/")) or "mesh"
+        fn = os.path.join(out_dir, "pointcache_%s_%sup_%g_%gfps.pc2" % (key, up, mpu, float(rt.frameRate)))
+        try:
+            _write_pc2(fn, frames, f0, 1.0)
+        except OSError:
+            fn = os.path.join(core.temp_dir(), "pointcache_%s_%s.pc2" % (key, uuid.uuid4().hex[:8]))
+            _write_pc2(fn, frames, f0, 1.0)
+            core.log("ストックのフォルダに書けないため、頂点アニメーションを一時フォルダに置きました（1 日で消えます）: %s" % fn)
+        mod = rt.Point_Cache()
+        rt.addModifier(node, mod)
+        mod.filename = fn
+        done.append(str(node.name))
+    if done:
+        core.log("頂点アニメーション（Point Cache）を付けました: %s" % ", ".join(done))
+    if skipped:
+        core.log("頂点アニメーションを付けられませんでした（読み込んだ頂点の並びが USD と違う）: %s" % ", ".join(skipped))
+    return len(done)
 
 
 def _nodes_by_path(new):
@@ -2465,7 +3137,6 @@ def _m3(m):
 
 def apply_animation(data, o):
     sel, nodes = _selected_nodes()
-    base = lambda n: re.sub(r"\.\d{3}$", "", n)
     by_name = {}
     for n in nodes:
         by_name.setdefault(n.name, n)
@@ -2491,7 +3162,9 @@ def apply_animation(data, o):
             rep["xforms"] += 1
         for S in data.get("skeletons", []):
             n = len(S["joints"])
-            found = {i: by_name.get(nm) for i, nm in enumerate(S["joints"]) if by_name.get(nm) is not None}
+            # ボーンも、オブジェクトの動きと同じく「そのままの名前 → 記号を落とした名前（nkey）」の順で探す
+            look = lambda nm: by_name.get(nm) or by_name.get(usdkit.nkey(nm))
+            found = {i: look(nm) for i, nm in enumerate(S["joints"]) if look(nm) is not None}
             for i, nm in enumerate(S["joints"]):
                 if i not in found:
                     rep["missing"].append(nm)

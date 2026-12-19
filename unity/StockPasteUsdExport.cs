@@ -57,6 +57,10 @@ namespace StockPasteUsd
                 if (string.IsNullOrEmpty(a) || !File.Exists(a)) continue;
                 var full = Path.GetFullPath(a);
                 var fname = Path.GetFileName(full);
+                // 元のフォルダごとに textures/<フォルダのハッシュ>/ へ分ける（別のフォルダの同じ名前の画像が混ざらない。
+                // 外部レビュー 2026-12-17 No.4 で再現）
+                var sub = SubDirOf(Path.GetDirectoryName(full));
+                var texDir = _texDir == null ? null : Path.Combine(_texDir, sub);
                 if (_tile != null)
                 {
                     // UDIM タイル別に分かれていたマテリアル: ファイル名のタイル番号を <UDIM> に戻し、全タイルをコピーする
@@ -65,23 +69,32 @@ namespace StockPasteUsd
                     {
                         var pat = rx.Replace(fname, "<UDIM>", 1);
                         var re = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(pat).Replace("<UDIM>", @"\d{4}") + "$");
-                        if (_texDir == null) return Path.Combine(Path.GetDirectoryName(full), pat).Replace('\\', '/');
-                        Directory.CreateDirectory(_texDir);
+                        if (texDir == null) return Path.Combine(Path.GetDirectoryName(full), pat).Replace('\\', '/');
+                        Directory.CreateDirectory(texDir);
                         foreach (var f in Directory.GetFiles(Path.GetDirectoryName(full)))
                         {
                             var n = Path.GetFileName(f);
-                            if (re.IsMatch(n) && !File.Exists(Path.Combine(_texDir, n))) File.Copy(f, Path.Combine(_texDir, n));
+                            if (re.IsMatch(n) && !File.Exists(Path.Combine(texDir, n))) File.Copy(f, Path.Combine(texDir, n));
                         }
-                        return "./textures/" + pat;
+                        return "./textures/" + sub + "/" + pat;
                     }
                 }
-                if (_texDir == null) return full.Replace('\\', '/');
-                Directory.CreateDirectory(_texDir);
-                var dst = Path.Combine(_texDir, fname);
+                if (texDir == null) return full.Replace('\\', '/');
+                Directory.CreateDirectory(texDir);
+                var dst = Path.Combine(texDir, fname);
                 if (!File.Exists(dst)) File.Copy(full, dst);
-                return "./textures/" + fname;
+                return "./textures/" + sub + "/" + fname;
             }
             return null;
+        }
+
+        static string SubDirOf(string dir)
+        {
+            using (var md5 = System.Security.Cryptography.MD5.Create())
+            {
+                var b = md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(dir).ToLowerInvariant()));
+                return BitConverter.ToString(b, 0, 5).Replace("-", "").ToLowerInvariant();
+            }
         }
 
         static string Cs(Material m, string prop)
@@ -96,6 +109,19 @@ namespace StockPasteUsd
         {
             foreach (var p in props) if (m.HasProperty(p)) return m.GetFloat(p);
             return def;
+        }
+
+        /// <summary>発光の色（リニア）。[HDR] の色プロパティは値がリニアのまま入っている（StockPasteUsdMaterials.SetEmissive と対）</summary>
+        static Color EmissiveLinear(Material m, string p)
+        {
+            var c = m.GetColor(p);
+            try
+            {
+                int i = m.shader.FindPropertyIndex(p);
+                if (i >= 0 && (m.shader.GetPropertyFlags(i) & UnityEngine.Rendering.ShaderPropertyFlags.HDR) != 0) return c;
+            }
+            catch { }
+            return c.linear;
         }
 
         static void WriteMaterial(StringBuilder sb, Material m, string name)
@@ -121,7 +147,7 @@ namespace StockPasteUsd
             string smoothTex = lil ? (reflect ? TexPath(m, "_SmoothnessTex") : null) : smoothFromBase ? baseTex : metalTex;
             string smoothCh = lil ? "r" : "a";
             bool emission = m.HasProperty("_UseEmission") ? Float(m, 0f, "_UseEmission") > 0.5f : m.IsKeywordEnabled("_EMISSION");
-            Color emi = emission && m.HasProperty("_EmissionColor") ? m.GetColor("_EmissionColor").linear : Color.black;
+            Color emi = emission && m.HasProperty("_EmissionColor") ? EmissiveLinear(m, "_EmissionColor") : Color.black;
             if (emission && emi.maxColorComponent <= 0f) emission = false;
             string emiTex = emission ? TexPath(m, "_EmissionMap") : null;
             bool transparent = m.HasProperty("_Surface") ? m.GetFloat("_Surface") > 0.5f
@@ -204,10 +230,12 @@ namespace StockPasteUsd
                 string bundled = null;
                 if (_texDir != null)
                 {
-                    Directory.CreateDirectory(_texDir);
-                    var dst = Path.Combine(_texDir, Path.GetFileName(full));
+                    var sub = SubDirOf(Path.GetDirectoryName(full));     // TexPath と同じ分け方（No.4）
+                    var dir = Path.Combine(_texDir, sub);
+                    Directory.CreateDirectory(dir);
+                    var dst = Path.Combine(dir, Path.GetFileName(full));
                     if (!File.Exists(dst)) File.Copy(full, dst);
-                    bundled = "./textures/" + Path.GetFileName(full);
+                    bundled = "./textures/" + sub + "/" + Path.GetFileName(full);
                 }
                 var imp = AssetImporter.GetAtPath(a) as TextureImporter;
                 nat.Append(first ? "" : ", ");
@@ -595,6 +623,9 @@ namespace StockPasteUsd
             return list;
         }
 
+        /// <summary>次のストックの名前（ウィンドウの名前欄。空なら選んだオブジェクトの名前）</summary>
+        internal static string NextName;
+
         [MenuItem("Stock USD/選択をストック", false, 0)]
         public static void StockSelection()
         {
@@ -609,7 +640,8 @@ namespace StockPasteUsd
                 return;
             }
             var roots = Selection.gameObjects.Select(g => g.name).ToArray();
-            string name = roots.Length == 1 ? roots[0] : roots[0] + " +" + (roots.Length - 1);
+            string name = !string.IsNullOrWhiteSpace(NextName) ? NextName.Trim() : roots.Length == 1 ? roots[0] : roots[0] + " +" + (roots.Length - 1);
+            NextName = null;
             string id = DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
             string stocks = Path.Combine(Core.StockRoot(), "stocks");
             string tmp = Path.Combine(stocks, "." + id);
