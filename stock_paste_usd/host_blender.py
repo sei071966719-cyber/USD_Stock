@@ -154,6 +154,14 @@ def scene_fps():
     return float(r.fps) / float(r.fps_base or 1.0)
 
 
+def set_scene_fps(fps):
+    """シーンの fps を変える（23.976 などは fps と fps_base の組で表す）"""
+    r = bpy.context.scene.render
+    n = max(1, int(round(float(fps))))
+    r.fps = n
+    r.fps_base = n / float(fps)
+
+
 def up_and_mpu():
     try:
         s = bpy.context.scene.unit_settings
@@ -3380,8 +3388,12 @@ def apply_animation(data, o):
     for ob in objs:
         by_name.setdefault(base(ob.name), ob)
         by_name.setdefault(usdkit.nkey(base(ob.name)), ob)
-    fps = scene_fps()
     tcps = float(data.get("tcps") or 24.0)
+    mode = core._paste_fps_mode()          # 動きの fps がシーンと違うとき（core.DEFAULT_OPTS の paste_fps）
+    if mode == "scene" and abs(scene_fps() - tcps) > 1e-6:
+        set_scene_fps(tcps)
+        core.log("シーンの fps をストックに合わせました: %g fps" % tcps)
+    fps = tcps if mode == "frames" else scene_fps()
     frames = [t / tcps * fps for t in data["times"]]
     G = lambda m: Matrix(m).transposed()      # USD（行ベクトル）→ mathutils（列ベクトル）
     rep = {"joints": 0, "shapes": 0, "xforms": 0, "missing": []}
@@ -3606,7 +3618,8 @@ def _stock_items(self, context):
         icon = {"animation": "ARMATURE_DATA", "material": "MATERIAL"}.get(s.meta.get("kind"), "FILE_3D")
         if s.thumb:
             try:
-                icon = (pc[s.id] if s.id in pc else pc.load(s.id, s.thumb, "IMAGE")).icon_id
+                key = str(s.thumb_key)
+                icon = (pc[key] if key in pc else pc.load(key, s.thumb, "IMAGE")).icon_id
             except Exception:
                 pass
         items.append((s.id, "%s%s  [%s]" % (s.name, {"animation": "（動き）", "material": "（マテリアル）"}.get(s.meta.get("kind"), ""),
@@ -3615,16 +3628,10 @@ def _stock_items(self, context):
     return _stock_items._keep
 
 
-def _session_items(self, context):
-    items = [(s["id"], core.session_display(s), "") for s in core.list_sessions()]
-    _session_items._keep = items or [("NONE", "（起動中の他のアプリがありません）", "")]
-    return _session_items._keep
-
 
 class SPU_Props(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty(name="ストック名", description="空欄なら自動")
     stock: bpy.props.EnumProperty(name="ストック", items=_stock_items)
-    target: bpy.props.EnumProperty(name="送信先", items=_session_items)
     materials: bpy.props.BoolProperty(name="マテリアル", default=True)
     animation: bpy.props.BoolProperty(name="モーション", default=False)
     rig: bpy.props.BoolProperty(name="リグ", default=True, description="アーマチュア・ウェイト・シェイプキーも書き出す")
@@ -3635,12 +3642,17 @@ class SPU_Props(bpy.types.PropertyGroup):
                                             description="ストックでまとめた同じ形のメッシュを、メッシュデータを共有して貼る（オフ: それぞれ別のメッシュ）")
     native_materials: bpy.props.BoolProperty(name="元マテリアル", default=True,
                                              description="Blender で作ったストックを貼るときは、元のノードツリーと全設定をそのまま再現する")
+    # 設定（config）を直接読み書きする: Blender を開き直しても選んだ方式が残る
+    paste_fps: bpy.props.EnumProperty(
+        name="動きの fps",
+        description="ストックの動きの fps がシーンと違うときの貼り方",
+        items=[("time", "時間を合わせる", "秒を保つ（12 fps の 12 フレーム → 24 fps のシーンでは 24 フレーム）", 0),
+               ("scene", "シーンの fps をストックに", "シーンの fps をストックと同じにする（12 fps の 12 フレームのまま）", 1),
+               ("frames", "フレームをそのまま", "fps は変えずに同じフレーム数で貼る（再生の速さは変わる）", 2)],
+        get=lambda self: core.PASTE_FPS_MODES.index(core._paste_fps_mode()),
+        set=lambda self, v: core.set_opt("paste_fps", core.PASTE_FPS_MODES[v]))
     show_count: bpy.props.IntProperty(name="表示数", default=8, min=2, max=200)
     partial_stock: bpy.props.StringProperty()
-    # 受信する（他のツールから送られたストックを貼る）。値は共通の設定（core.opt("accept")）に持つ
-    accept: bpy.props.BoolProperty(name="受信する", description="他のツールから送られたストックを、このシーンに貼る",
-                                   get=lambda self: bool(core.opt("accept")),
-                                   set=lambda self, v: (core.set_opt("accept", bool(v)), core.write_heartbeat()) and None)
 
 
 class SPU_OT_rename(bpy.types.Operator):
@@ -3695,9 +3707,7 @@ class SPU_OT_change_root(bpy.types.Operator):
             core.notify("このフォルダは日本語などの全角文字を含むため、Maya / 3ds Max の USD が読み書きできません。"
                         "半角英数字だけのフォルダを選んでください: %s" % d, error=True)
             return {"CANCELLED"}
-        core.remove_heartbeat()
         core.set_stock_root(d)
-        core.write_heartbeat()
         _redraw()
         return {"FINISHED"}
 
@@ -3808,21 +3818,6 @@ class SPU_OT_partial_paste(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class SPU_OT_send(bpy.types.Operator):
-    bl_idname = "stock_usd.send"
-    bl_label = "送信"
-
-    def execute(self, context):
-        p = context.window_manager.stock_usd
-        s = core.get_stock(p.stock) or core.latest_stock()
-        if s and p.target not in ("", "NONE"):
-            core.send_stock(s, p.target, bool(p.namespace))
-            core.notify("送信しました")
-        else:
-            core.notify("送信先またはストックがありません", error=True)
-        return {"FINISHED"}
-
-
 class SPU_OT_select(bpy.types.Operator):
     bl_idname = "stock_usd.select"
     bl_label = "このストックを選ぶ"
@@ -3854,7 +3849,7 @@ class SPU_OT_delete(bpy.types.Operator):
 class SPU_PT_panel(bpy.types.Panel):
     """Blender の作法に合わせた並び（参考: マットキャップの選択・アセットブラウザ・各エディタのサイドバー）:
     サムネイルは template_icon_view（クリックでサムネイルの一覧が開く）、含めるものはアイコンのトグル、
-    めったに使わないもの（送信・設定）は閉じたサブパネル"""
+    めったに使わないもの（設定）は閉じたサブパネル"""
     bl_label = "Stock Paste USD"
     bl_idname = "SPU_PT_panel"
     bl_space_type = "VIEW_3D"
@@ -3900,23 +3895,6 @@ class SPU_PT_panel(bpy.types.Panel):
             lay.label(text=_MSG["text"], icon="ERROR" if _MSG["error"] else "INFO")
 
 
-class SPU_PT_send(bpy.types.Panel):
-    bl_label = "送信"
-    bl_idname = "SPU_PT_send"
-    bl_parent_id = "SPU_PT_panel"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Stock USD"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        p = context.window_manager.stock_usd
-        row = self.layout.row(align=True)
-        row.prop(p, "target", text="")
-        row.operator("stock_usd.send", text="", icon="EXPORT")
-        self.layout.prop(p, "accept", text="ほかのアプリから受信する")
-
-
 class SPU_PT_manage(bpy.types.Panel):
     bl_label = "管理と設定"
     bl_idname = "SPU_PT_manage"
@@ -3940,17 +3918,18 @@ class SPU_PT_manage(bpy.types.Panel):
         col.prop(p, "paste_instances", text="同じ形はインスタンス")
         col.prop(p, "native_materials", text="元のマテリアル")
         col.prop(p, "namespace", text="名前の先頭にストック名")
+        col.prop(p, "paste_fps", text="動きの fps")
         lay.use_property_split = False
         row = lay.row(align=True)
         row.operator("stock_usd.change_root", text="保存先を変更...", icon="FILEBROWSER")
         r = lay.row()
         r.enabled = False
-        r.label(text=core.stock_root())
+        r.label(text=core.stock_location())
 
 
-_CLASSES = (SPU_PrimItem, SPU_Props, SPU_UL_prims, SPU_OT_partial_paste, SPU_OT_stock, SPU_OT_stock_animation, SPU_OT_paste, SPU_OT_send,
+_CLASSES = (SPU_PrimItem, SPU_Props, SPU_UL_prims, SPU_OT_partial_paste, SPU_OT_stock, SPU_OT_stock_animation, SPU_OT_paste,
             SPU_OT_select, SPU_OT_delete, SPU_OT_rename, SPU_OT_open_folder, SPU_OT_change_root, SPU_PT_panel,
-            SPU_PT_send, SPU_PT_manage)
+            SPU_PT_manage)
 
 
 def register():
@@ -3964,7 +3943,6 @@ def register():
 
 def unregister():
     core.stop_polling()
-    core.remove_heartbeat()
     if _PREVIEWS["pcoll"] is not None:
         try:
             import bpy.utils.previews

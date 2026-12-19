@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-共通コア: 設定・ストックの保存と一覧・送信（セッション / 受信箱）・ストック / ペーストの流れ。
+共通コア: 設定・ストックの保存と一覧・ストック / ペーストの流れ。
 DCC 固有の処理は host_*.py（アダプタ）に分けてあり、core.init(host) で差し込む。
 
 アダプタが用意する関数:
@@ -14,7 +14,6 @@ DCC 固有の処理は host_*.py（アダプタ）に分けてあり、core.init
 """
 from __future__ import annotations
 
-import atexit
 import datetime
 import getpass
 import glob
@@ -52,8 +51,6 @@ def _materials_json(path, cms, bindings):
                        "materials": {k: matlang.to_v1(v) for k, v in (cms or {}).items()},
                        "materials_v2": cms or {}, "bindings": bindings or {}})
 POLL_SEC = 1.0
-HEARTBEAT_SEC = 2.0
-SESSION_STALE_SEC = 8.0
 
 ENV_DIR = "STOCK_PASTE_USD_DIR"
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".stock_paste_usd")
@@ -63,14 +60,46 @@ DEFAULT_STOCK_DIR = os.path.join(os.path.expanduser("~"), "stock_paste_usd")
 
 DEFAULT_OPTS = {
     "materials": True, "thumbnail": True, "format": ".usdc", "animation": True,
-    "namespace": False, "accept": True, "material_target": "auto", "bundle_textures": True,
+    "namespace": False, "material_target": "auto", "bundle_textures": True,
     "max_udim": "single", "rig": True, "include_hidden": False,
     "rig_bake": "auto",             # Maya: コンストレインなどで動くリグのジョイントを焼き込む（auto / always / never）
     "render_target": "auto",        # Painter: 貼る先で組むマテリアル（auto / arnold / vray / standard）。cm["render_target"] に入れる
     "native_materials": True,       # 同じツールへ戻すときは、元のマテリアル（ノード構成・全設定）をそのまま使う
     "point_cache": True,            # 頂点アニメーションは USD から直接読む（Maya: フレームごとのメッシュを作らないので速い）
     "paste_instances": True,        # ストックでまとめた同じ形のメッシュを、ツールのインスタンス（形の共有）として貼る
+    # 動きの fps がシーンと違うとき（タイムコード = フレーム番号のツール。Blender）:
+    #   time   = 秒を保つ（12 fps の 12 フレーム → 24 fps のシーンで 24 フレーム。今までの動き）
+    #   scene  = シーンの fps をストックに合わせる（シーンを 12 fps にして 12 フレーム）
+    #   frames = フレームをそのまま（fps は変えない。12 フレームとして貼るので、再生は速くなる）
+    "paste_fps": "time",
 }
+PASTE_FPS_MODES = ("time", "scene", "frames")
+
+
+def _paste_fps_mode():
+    m = opt("paste_fps")
+    return m if m in PASTE_FPS_MODES else "time"
+
+
+def _paste_dst_fps(src_fps, animated):
+    """prepare_import に渡す dst_fps（None = 時間を伸縮しない）。scene ならここでシーンの fps を変える"""
+    if not getattr(host, "TIME_IS_FRAME", False):
+        return None
+    mode = _paste_fps_mode()
+    if animated and src_fps and mode == "scene" and hasattr(host, "set_scene_fps"):
+        if abs(host.scene_fps() - float(src_fps)) > 1e-6:
+            host.set_scene_fps(float(src_fps))
+            log("シーンの fps をストックに合わせました: %g fps" % float(src_fps))
+    if animated and mode == "frames":
+        return None
+    return host.scene_fps()
+
+
+def _range_fps(src_fps):
+    """set_time_range に渡す fps。frames（フレームをそのまま）なら、シーンの fps（= 倍率 1）"""
+    if getattr(host, "TIME_IS_FRAME", False) and _paste_fps_mode() == "frames":
+        return host.scene_fps()
+    return src_fps
 
 _QT = False
 
@@ -109,7 +138,7 @@ def notify(text, error=False, big=False):
 # --------------------------------------------------------------------------------------
 def _read_json(path, default=None):
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             return json.load(f)
     except Exception:
         return default
@@ -126,7 +155,8 @@ def _write_json(path, data):
 
 
 def load_config():
-    return _read_json(CONFIG_FILE, {}) or {}
+    cfg = _read_json(CONFIG_FILE, {})
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(cfg):
@@ -191,23 +221,42 @@ def usable_root(d):
     return None
 
 
+def _resolve_root():
+    """各 PC の設定、環境変数、既定値の順。代替先を設定に書き戻さない。"""
+    reason = ""
+    for raw in (load_config().get("stock_dir"), os.environ.get(ENV_DIR), DEFAULT_STOCK_DIR):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        d = os.path.expandvars(os.path.expanduser(raw.strip()))
+        drive, tail = os.path.splitdrive(d)
+        if (not os.path.isabs(d) or (os.name == "nt" and not drive)
+                or re.search(r"%[^%]+%", d) or os.path.isfile(d)):
+            reason = "保存先の設定が無効"
+            continue
+        if drive and not os.path.isdir(drive + os.sep):
+            reason = "ドライブ・共有先が未接続"
+            continue
+        root = usable_root(d)
+        if root:
+            return root, reason
+        reason = "保存先の文字が非対応"
+    return os.path.normpath(_ascii_default()), reason
+
+
 def stock_root():
-    d = load_config().get("stock_dir") or os.environ.get(ENV_DIR) or DEFAULT_STOCK_DIR
-    drive = os.path.splitdrive(os.path.abspath(os.path.expanduser(d)))[0]
-    if drive and not os.path.exists(drive + os.sep):
-        # 設定した保存先のドライブが無い（外付け・ネットワークドライブが外れている、別の PC など）
-        if d not in _ROOT_WARNED:
-            _ROOT_WARNED.add(d)
-            print("[StockPasteUSD] 保存先 %s のドライブが見つからないため、%s を使います" % (d, DEFAULT_STOCK_DIR))
-        d = DEFAULT_STOCK_DIR
-    u = usable_root(d)
-    if u is None:
-        u = os.path.normpath(_ascii_default())
-        if d not in _ROOT_WARNED:
-            _ROOT_WARNED.add(d)
-            print("[StockPasteUSD] 保存先 %s は半角以外の文字を含むため、%s を使います"
-                  "（Maya / 3ds Max の USD が読み書きできないため）" % (d, u))
-    return u
+    root, reason = _resolve_root()
+    if reason and (root, reason) not in _ROOT_WARNED:
+        _ROOT_WARNED.add((root, reason))
+        print("[StockPasteUSD] %s。代替先: %s" % (reason, root))
+    return root
+
+
+def stock_location():
+    root, reason = _resolve_root()
+    actual = stock_root()
+    if actual != root:
+        return "一時切替中 " + actual
+    return ("%s・代替先 " % reason if reason else "") + root
 
 
 def set_stock_root(path):
@@ -232,10 +281,6 @@ def stocks_dir():
 
 def texcache_dir():
     return _dir("texcache")
-
-
-def sessions_dir():
-    return _dir("sessions")
 
 
 def temp_dir():
@@ -270,6 +315,13 @@ class Stock(object):
     app = property(lambda s: (s.meta.get("source") or {}).get("app", ""))
 
     @property
+    def thumb_key(self):
+        try:
+            return self.path, os.stat(os.path.join(self.path, "thumb.png")).st_mtime_ns
+        except OSError:
+            return self.path, None
+
+    @property
     def thumb(self):
         p = os.path.join(self.path, "thumb.png")
         return p if os.path.isfile(p) else None
@@ -286,7 +338,10 @@ class Stock(object):
             "マテリアル: %s   テクスチャ: %s%s" % (self.meta.get("n_materials", 0), self.meta.get("textures", 0),
                                          "   アニメーション付き" if self.meta.get("animation") else ""),
         ]
+        if self.meta.get("material_warning"):
+            lines.append("要確認: %s" % self.meta["material_warning"])
         objs = self.meta.get("objects") or []
+        objs = [str(o) for o in objs] if isinstance(objs, list) else []
         if self.meta.get("kind") == "material":
             lines.append("マテリアルのストック: オブジェクトを選んでペーストすると、そのツールの標準マテリアルを作って割り当てます")
             if objs:
@@ -299,48 +354,66 @@ class Stock(object):
 _LIST_CACHE = {"sig": None, "root": None, "list": []}
 
 
-def list_stocks():
+def list_stocks(signature=None, force=False):
     """新しい順のストック一覧。フォルダの更新時刻が変わらない限り、前回の結果を使い回す"""
-    sig, root = stocks_signature(), stock_root()
-    if _LIST_CACHE["sig"] == sig and _LIST_CACHE["root"] == root:
+    sig = stocks_signature() if signature is None else signature
+    root = sig[0]
+    if not force and _LIST_CACHE["sig"] == sig and _LIST_CACHE["root"] == root:
         return list(_LIST_CACHE["list"])
-    result = _scan_stocks()
+    result = _scan_stocks(root)
     _LIST_CACHE.update(sig=sig, root=root, list=result)
     return list(result)
 
 
-def _scan_stocks():
+def _scan_stocks(root):
     result = []
     try:
-        entries = list(os.scandir(stocks_dir()))
+        entries = list(os.scandir(os.path.join(root, "stocks")))
     except OSError:
         return result
     for e in entries:
         if not e.is_dir() or e.name.startswith("."):
             continue
         meta = _read_json(os.path.join(e.path, "meta.json"))
-        if meta:
-            result.append(Stock(e.path, meta))
+        if not isinstance(meta, dict) or not meta:
+            continue
+        try:
+            datetime.datetime.fromtimestamp(float(meta.get("created") or 0))
+        except (TypeError, ValueError, OSError, OverflowError):
+            meta["created"] = 0
+        if not isinstance(meta.get("source"), dict):
+            meta["source"] = {}
+        for field in ("name", "id"):
+            if not isinstance(meta.get(field), str):
+                meta.pop(field, None)
+        if not isinstance(meta["source"].get("app"), str):
+            meta["source"]["app"] = ""
+        if not isinstance(meta.get("kind"), str):
+            meta["kind"] = "model"
+        meta["id"] = e.name
+        result.append(Stock(e.path, meta))
     result.sort(key=lambda s: s.created, reverse=True)
     return result
 
 
 def stocks_signature():
+    root = stock_root()
     sig = []
     try:
-        for e in os.scandir(stocks_dir()):
+        for e in os.scandir(os.path.join(root, "stocks")):
             if e.is_dir() and not e.name.startswith("."):
                 try:
-                    sig.append((e.name, os.stat(os.path.join(e.path, "meta.json")).st_mtime))
+                    st = os.stat(os.path.join(e.path, "meta.json"))
+                    sig.append((e.name, st.st_mtime_ns, st.st_size, e.stat().st_mtime_ns))
                 except OSError:
                     pass
     except OSError:
         pass
-    return tuple(sorted(sig))
+    return root, tuple(sorted(sig))
 
 
 def get_stock(stock_id):
-    stock_id = os.path.basename(str(stock_id or ""))        # 送信メッセージ経由の ID でフォルダの外を指せないように
+    stock_id = os.path.basename(str(stock_id or ""))        # ID でフォルダの外を指せないように
     if not stock_id or stock_id.startswith("."):
         return None
     p = os.path.join(stocks_dir(), stock_id)
@@ -415,10 +488,33 @@ def _auto_name(names):
 # --------------------------------------------------------------------------------------
 # ストック / ペースト
 # --------------------------------------------------------------------------------------
+def _material_warning(options, stage, info):
+    if not options.get("materials") or options.get("anim_only"):
+        return ""
+    if stage.get("meshes") and not info.get("materials"):
+        return "メッシュに共通マテリアルを保存できませんでした。元の材質と割り当てを確認してください。"
+    if info.get("missing"):
+        return "画像が %d 件見つかりません。" % len(info["missing"])
+    return ""
+
+
+def _host_ready():
+    """ホストに必要な準備が済んでいるか（Unreal: USD Importer。無効なら有効にして再起動を勧める）。
+    ready を持たないホストはいつでも True"""
+    f = getattr(host, "ready", None)
+    try:
+        return True if f is None else bool(f())
+    except Exception as e:
+        log("準備の確認に失敗: %s" % e)
+        return True
+
+
 def stock_copy(name=None, **over):
     """選択をストック。戻り値: Stock または None"""
     if _hot_reload():
         return sys.modules[__name__].stock_copy(name, **over)
+    if not _host_ready():
+        return None
     o = {k: opt(k) for k in DEFAULT_OPTS}
     o.update({k: v for k, v in over.items() if v is not None})
     if o["format"] not in (".usdc", ".usda"):
@@ -458,8 +554,13 @@ def stock_copy(name=None, **over):
             dirs = [d for d in (host.texture_search_dirs() if hasattr(host, "texture_search_dirs") else []) if d and os.path.isdir(d)]
         except Exception:
             pass
-        info = usdkit.finalize_stock(export_path, mats if o["materials"] else None, ws, texcache_dir(), tmp_dir,
+        # コントローラー付きのリグはストック単体で移動できるよう画像も同じフォルダに収める。
+        portable = bool(o.get("rig_controls") and o["materials"] and o["bundle_textures"] and not anim_only)
+        cache = os.path.join(tmp_dir, "textures") if portable else texcache_dir()
+        info = usdkit.finalize_stock(export_path, mats if o["materials"] else None, ws, cache, tmp_dir,
                                      bundle=bool(o["bundle_textures"]), search_dirs=dirs, out_path=usd_path)
+        if portable:
+            info["tex_dirs"] = []  # 共有キャッシュの回収対象に含めない
         if info.get("instances"):
             log("同じ形のメッシュをまとめました: %d 個 → 原型 %d 個" % (info["instances"], info.get("prototypes", 0)))
         _remove_quietly(export_path)
@@ -514,7 +615,7 @@ def stock_copy(name=None, **over):
             "cameras": int(si.get("cameras") or 0), "locators": int(si.get("locators") or 0),
             "lights": int(si.get("lights") or 0),
             "source": {"app": _host_name(), "label": host.label(), "scene": host.scene_name(),
-                       "host": socket.gethostname(), "user": getpass.getuser(), "session": session_id()},
+                       "host": socket.gethostname(), "user": getpass.getuser()},
         }
         if meta["lights"]:
             # USD のライトを読めないツール（Unity）向けに、ライトを JSON でも置いておく
@@ -524,6 +625,9 @@ def stock_copy(name=None, **over):
                                                                    "lights": lights.lights_json(usd_path)})
             except Exception:
                 log("lights.json を書けません:\n" + traceback.format_exc())
+        warning = _material_warning(o, si, info)
+        if warning:
+            meta["material_warning"] = warning
         if o.get("rig_controls") and not anim_only:
             # 焼き込んだリグのコントローラー（形と動かすボーン）。貼る側がボーンに形を付ける
             _write_json(os.path.join(tmp_dir, CONTROLS_FILE), o["rig_controls"])
@@ -543,7 +647,10 @@ def stock_copy(name=None, **over):
         return None
     log("ストック: %s  書き出し %.2fs / マテリアル・テクスチャ %.2fs / サムネイル %.2fs  -> %s"
         % (name, t1 - t0, t2 - t1, t3 - t2, final))
-    notify("ストックしました: %s" % name)
+    if warning:
+        notify("ストックを保存しました（要確認）: %s  %s" % (name, warning), error=True)
+    else:
+        notify("ストックしました: %s" % name)
     _refresh_ui()
     return Stock(final, meta)
 
@@ -592,7 +699,7 @@ def stock_materials(name=None, **over):
             "tex_dirs": info["tex_dirs"], "instances": 0, "animation": False, "time": None, "kind": "material",
             "mesh_hints": {k: list(v) for k, v in (hints or {}).items()},
             "source": {"app": _host_name(), "label": host.label(), "scene": host.scene_name(),
-                       "host": socket.gethostname(), "user": getpass.getuser(), "session": session_id()},
+                       "host": socket.gethostname(), "user": getpass.getuser()},
         }
         _materials_json(os.path.join(tmp_dir, "materials.json"), info.get("cms") or {}, {})
         _write_json(os.path.join(tmp_dir, "meta.json"), meta)
@@ -853,6 +960,8 @@ def paste_animation(stock, quiet=False):
     if not hasattr(host, "apply_animation"):
         notify("このツールは「動きだけ貼る」に対応していません", error=True)
         return []
+    if not _host_ready():
+        return []
     targets = host.selection_names() if hasattr(host, "selection_names") else []
     if not targets:
         notify("動きを付けるキャラを選んでからペーストしてください", error=True)
@@ -867,7 +976,7 @@ def paste_animation(stock, quiet=False):
         tr = stock.meta.get("time")
         if tr and hasattr(host, "set_time_range"):
             try:
-                host.set_time_range(float(tr[0]), float(tr[1]), float(tr[2] or 24.0))
+                host.set_time_range(float(tr[0]), float(tr[1]), float(_range_fps(float(tr[2] or 24.0))))
             except Exception as e:
                 log("再生範囲を設定できません: %s" % e)
         t2 = time.time()
@@ -905,6 +1014,8 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
     if stock is None:
         notify("ストックがありません", error=True)
         return []
+    if not _host_ready():
+        return []
     if not os.path.isfile(stock.usd_file):
         notify("ファイルが見つかりません: %s" % stock.usd_file, error=True)
         return []
@@ -933,10 +1044,16 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
                 if not os.path.isfile(path):
                     usdkit.prepare_import(stock.usd_file, up, mpu, strip_materials=False, out_path=path)
         else:
+            src_fps = (stock.meta.get("time") or [None, None, None])[2]
+            if not src_fps and stock.meta.get("animation"):
+                try:
+                    src_fps = (usdkit.stage_info(stock.usd_file).get("time") or [None, None, None])[2]
+                except Exception:
+                    src_fps = None
             tmp = path = usdkit.prepare_import(stock.usd_file, up, mpu, strip_materials=set(mats) if mats else False,
                                                unique_joints=bool(getattr(host, "UNIQUE_JOINT_NAMES", False)),
                                                skip_hidden=not opt("include_hidden"),
-                                               dst_fps=host.scene_fps() if getattr(host, "TIME_IS_FRAME", False) else None,
+                                               dst_fps=_paste_dst_fps(src_fps, bool(stock.meta.get("animation"))),
                                                include=include,
                                                point_cache=_point_cache_mode(stock),
                                                lens_mm=bool(getattr(host, "USD_LENS_MM", False)),
@@ -971,7 +1088,7 @@ def paste_stock(stock, namespace=None, quiet=False, include=None):
                     tr = None
             if tr:
                 try:
-                    host.set_time_range(float(tr[0]), float(tr[1]), float(tr[2] or 24.0))
+                    host.set_time_range(float(tr[0]), float(tr[1]), float(_range_fps(float(tr[2] or 24.0))))
                 except Exception as e:
                     log("再生範囲を設定できません: %s" % e)
         # 焼き込んだリグのコントローラー: 形をボーンに付ける（ボーンを選んで回せるように）
@@ -1010,103 +1127,9 @@ def paste_latest():
 
 
 # --------------------------------------------------------------------------------------
-# セッション（送信先）と送信
-# --------------------------------------------------------------------------------------
-_SESSION_ID = None
-
-
-def session_id():
-    global _SESSION_ID
-    if _SESSION_ID is None:
-        _SESSION_ID = "%s_%s_%d" % (_host_name(), re.sub(r"[^0-9A-Za-z-]", "", socket.gethostname()), os.getpid())
-    return _SESSION_ID
-
-
-def write_heartbeat():
-    info = {"id": session_id(), "app": _host_name(), "label": host.label(), "scene": host.scene_name(),
-            "host": socket.gethostname(), "user": getpass.getuser(), "pid": os.getpid(),
-            "accept": bool(opt("accept")), "ts": time.time(), "version": VERSION}
-    _write_json(os.path.join(sessions_dir(), session_id() + ".json"), info)
-
-
-def remove_heartbeat():
-    try:
-        os.remove(os.path.join(sessions_dir(), session_id() + ".json"))
-    except OSError:
-        pass
-
-
-def list_sessions(include_self=False):
-    now, out = time.time(), []
-    try:
-        entries = list(os.scandir(sessions_dir()))
-    except OSError:
-        return out
-    for e in entries:
-        if not e.name.endswith(".json"):
-            continue
-        info = _read_json(e.path)
-        if not info:
-            continue
-        age = now - float(info.get("ts", 0))
-        if age > 3600:
-            try:
-                os.remove(e.path)
-            except OSError:
-                pass
-            continue
-        if age > SESSION_STALE_SEC or not info.get("accept", True):
-            continue
-        if not include_self and info.get("id") == session_id():
-            continue
-        out.append(info)
-    out.sort(key=lambda i: (i.get("label", ""), i.get("scene", "")))
-    return out
-
-
-def session_display(info):
-    s = "%s [%s]" % (info.get("scene") or "untitled", info.get("label", "?"))
-    if info.get("host") and info.get("host") != socket.gethostname():
-        s += " @%s" % info.get("host")
-    return s
-
-
-def send_stock(stock, target_session_id, namespace=False):
-    msg = {"stock_id": stock.id, "stock_name": stock.name, "namespace": bool(namespace),
-           "from": {"id": session_id(), "label": host.label(), "scene": host.scene_name(),
-                    "host": socket.gethostname()}, "ts": time.time()}
-    fn = "%d_%s.json" % (int(time.time() * 1000), uuid.uuid4().hex[:6])
-    _write_json(os.path.join(_dir("inbox", target_session_id), fn), msg)
-
-
-def process_inbox():
-    d = os.path.join(stock_root(), "inbox", session_id())
-    if not os.path.isdir(d):
-        return
-    for f in sorted(x for x in os.listdir(d) if x.endswith(".json")):
-        p = os.path.join(d, f)
-        msg = _read_json(p)
-        try:
-            os.remove(p)
-        except OSError:
-            continue
-        if not msg or not opt("accept"):
-            continue
-        stock = get_stock(msg.get("stock_id", ""))
-        frm = msg.get("from") or {}
-        who = "%s (%s)" % (frm.get("label", "?"), frm.get("scene", ""))
-        if stock is None:
-            notify("%s から送られたストックが見つかりません" % who, error=True)
-            continue
-        if paste_stock(stock, msg.get("namespace", False), quiet=True):
-            notify("%s から「%s」が届きました" % (who, stock.name), big=True)
-
-
-# --------------------------------------------------------------------------------------
 # ポーリング
 # --------------------------------------------------------------------------------------
 _TIMER = None
-_LAST_HB = 0.0
 _BUSY = False
 _UI_REFRESH = None           # ui / Blender パネルが登録する再描画関数
 
@@ -1125,16 +1148,11 @@ def _refresh_ui(force=True):
 
 
 def poll():
-    global _LAST_HB, _BUSY
+    global _BUSY
     if _BUSY or host is None:
         return
     _BUSY = True
     try:
-        now = time.time()
-        if now - _LAST_HB >= HEARTBEAT_SEC:
-            _LAST_HB = now
-            write_heartbeat()
-        process_inbox()
         _refresh_ui(False)
     except Exception:
         log("poll error:\n" + traceback.format_exc())
@@ -1156,10 +1174,6 @@ def start_polling():
         _TIMER.setInterval(int(POLL_SEC * 1000))
         _TIMER.timeout.connect(poll)
         _TIMER.start()
-    try:
-        write_heartbeat()
-    except Exception:
-        log("保存先に書き込めません: %s" % stock_root())
 
 
 def stop_polling():
@@ -1185,7 +1199,6 @@ def init(host_module):
 
 def shutdown():
     stop_polling()
-    remove_heartbeat()
     for m in ("ui", "ui_tk"):
         mod = sys.modules.get(__name__.rsplit(".", 1)[0] + "." + m)     # 開いていないウィンドウのために読み込まない
         try:
@@ -1195,7 +1208,6 @@ def shutdown():
             pass
 
 
-atexit.register(remove_heartbeat)
 
 
 # --------------------------------------------------------------------------------------

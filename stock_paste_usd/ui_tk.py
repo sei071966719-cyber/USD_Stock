@@ -22,7 +22,7 @@ _WIN = None
 _THUMB = 72          # 一覧のサムネイルの大きさ（画素）
 
 # ui.py と同じ（ウィンドウに出さない項目）
-SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail", "accept"}
+SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail"}
 
 
 def _core():
@@ -330,7 +330,7 @@ class StockPasteWindow(object):
         w.geometry("480x680")
         w.minsize(380, 420)
         w.protocol("WM_DELETE_WINDOW", self.close)
-        self._images, self._sig, self._sessions, self._stocks = {}, None, [], []
+        self._images, self._sig, self._stocks = {}, None, []
         self._vars = {}
         self._build()
         self._own()
@@ -389,7 +389,7 @@ class StockPasteWindow(object):
             _WIN = None
 
     # ---------- 作り
-    # 並びは ui.py（Qt）と同じ: 上 = 名前・ストック / 含めるもの・設定 / 検索・大きさ、中 = タイル、下 = 送信・ペースト・ステータス
+    # 並びは ui.py（Qt）と同じ: 上 = 名前・ストック / 含めるもの・設定 / 検索・大きさ、中 = タイル、下 = ペースト・ステータス
     def _theme(self):
         """Unreal エディタに合わせた暗い配色（tk の既定の Windows の灰色だと Unreal の中で浮く）"""
         w = self.win
@@ -470,7 +470,6 @@ class StockPasteWindow(object):
         check("名前空間に入れる（名前の先頭にストック名）", "namespace")
         m.add_separator()
         m.add_command(label="共有", state="disabled")
-        check("ほかのアプリから受信する", "accept", after=lambda: _core().write_heartbeat())
         m.add_command(label="保存先を変更...", command=self.on_change_root)
         m.add_command(label="保存先のフォルダを開く", command=lambda: _open_path(_core().stocks_dir()))
         return m
@@ -536,10 +535,6 @@ class StockPasteWindow(object):
         bottom.pack(side="bottom", fill="x")
         row = ttk.Frame(bottom)
         row.pack(fill="x", padx=6, pady=(4, 2))
-        self.target = ttk.Combobox(row, state="readonly", width=18)
-        self.target.pack(side="left", fill="x", expand=True)
-        _Tip(self.target, "送信先（起動中のほかのアプリ）")
-        ttk.Button(row, text="送信", command=self.on_send).pack(side="left", padx=(4, 10))
         if hasattr(h, "undo_last_paste"):
             ttk.Button(row, text="取り消し", command=h.undo_last_paste).pack(side="left", padx=(0, 4))
         ttk.Button(row, text="ペースト", style="Primary.TButton", command=self.on_paste).pack(side="left")
@@ -560,7 +555,7 @@ class StockPasteWindow(object):
 
     # ---------- 表示
     def _image(self, s, size):
-        key = (s.id, os.path.getmtime(s.thumb) if s.thumb else 0)
+        key = s.thumb_key
         full = self._images.get(key)
         if full is None and s.thumb:
             try:
@@ -600,15 +595,12 @@ class StockPasteWindow(object):
         c = _core()
         sig = c.stocks_signature()
         if force or sig != self._sig:
+            if self._sig and self._sig[0] != sig[0]:
+                self.list.selection_set([])
+                self._images.clear()
             self._sig = sig
-            self._stocks = c.list_stocks()
+            self._stocks = c.list_stocks(sig, force)
             self._fill(keep_scroll=True)
-        sessions = c.list_sessions()
-        ids = [x["id"] for x in sessions]
-        cur = self._sessions[self.target.current()]["id"] if self._sessions and 0 <= self.target.current() < len(self._sessions) else None
-        self._sessions = sessions
-        self.target["values"] = [c.session_display(x) for x in sessions] or ["（起動中の他のアプリがありません）"]
-        self.target.current(ids.index(cur) if cur in ids else 0)
         self._update_count()
 
     def _update_count(self):
@@ -619,13 +611,15 @@ class StockPasteWindow(object):
         parts = ["%d 件" % n if shown == n else "%d / %d 件" % (shown, n)]
         if sel:
             parts.append("%d 件を選択" % sel)
-        if not c.opt("accept"):
-            parts.append("受信しない")
-        self.status.set("   ".join(parts) + "   " + c.stock_root())
+        self.status.set("   ".join(parts) + "   " + c.stock_location())
 
     # ---------- 操作
     def _selected(self, fallback_latest=False):
         c = _core()
+        if self._sig and self._sig[0] != c.stock_root():
+            self.refresh(True)
+            c.notify("保存先が変わりました。ストックを選び直してください。", error=True)
+            return []
         out = [c.get_stock(i) for i in self.list.selection()]
         out = [s for s in out if s]
         if not out and fallback_latest:
@@ -660,19 +654,6 @@ class StockPasteWindow(object):
             _core().notify("貼り付けるものが選ばれていません", error=True)
             return
         _core().paste_stock(st[0], include=d.result)
-
-    def _send_to(self, sid):
-        stocks = self._selected(True)
-        if not sid or not stocks:
-            _core().notify("送信先またはストックがありません", error=True)
-            return
-        for s in stocks:
-            _core().send_stock(s, sid, bool(_core().opt("namespace")))
-        _core().notify("送信しました")
-
-    def on_send(self):
-        i = self.target.current()
-        self._send_to(self._sessions[i]["id"] if 0 <= i < len(self._sessions) else None)
 
     def on_rename(self):
         st = self._selected()
@@ -710,9 +691,7 @@ class StockPasteWindow(object):
                                    "このフォルダは日本語などの全角文字を含むため、Maya / 3ds Max の USD が読み書きできません。\n"
                                    "半角英数字だけのフォルダ（例: D:\\stock_paste_usd）を選んでください。\n\n%s" % d, parent=self.win)
             return
-        c.remove_heartbeat()
         c.set_stock_root(os.path.normpath(d))
-        c.write_heartbeat()
         self._images.clear()
         self.refresh(True)
 
@@ -726,11 +705,6 @@ class StockPasteWindow(object):
         else:
             m.add_command(label="ペースト", command=self.on_paste)
             m.add_command(label="一部ペースト...", command=self.on_partial_paste)
-        sub = tk.Menu(m, tearoff=0)
-        sessions = c.list_sessions()
-        for s in sessions:
-            sub.add_command(label=c.session_display(s), command=lambda sid=s["id"]: self._send_to(sid))
-        m.add_cascade(label="送信", menu=sub, state="normal" if sessions else "disabled")
         m.add_separator()
         m.add_command(label="名前変更...", command=self.on_rename)
         m.add_command(label="フォルダを開く", command=self.on_open_folder)

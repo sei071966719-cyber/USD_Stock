@@ -214,6 +214,16 @@ namespace StockPasteUsd
                 if (p.GetPath().ToString() == rp) return root;
                 var chain = new List<string>();
                 for (var q = p; q.IsValid() && q.GetPath().ToString() != rp && !q.IsPseudoRoot(); q = q.GetParent()) chain.Insert(0, UsdNames.Decode((string)q.GetName()));
+                // 一番上の prim が 1 つだけで、それ自体が形（Maya は transform と shape を 1 つの Mesh に書く）のとき、
+                // 読み込み側はそれを入れ物にせず root そのものにする → root を defaultPrim とみなす
+                // （2026-12-19 実測: Maya で動く球 1 つをストック → Unity で「オブジェクトが見つかりません /maya_check_sphere」）
+                if (chain.Count > 0 && defPrim != null && defPrim.IsValid() && rootPrim.IsPseudoRoot()
+                    && chain[0] == UsdNames.Decode((string)defPrim.GetName()))
+                {
+                    bool asChild = false;
+                    foreach (Transform c in root) if (c.name == chain[0] || c.name.Replace(':', '_') == chain[0]) { asChild = true; break; }
+                    if (!asChild) chain.RemoveAt(0);
+                }
                 var t = root;
                 foreach (var n in chain)
                 {

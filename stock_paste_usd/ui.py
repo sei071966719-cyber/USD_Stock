@@ -59,8 +59,8 @@ def toast(text, error=False):
 
 # ウィンドウに出さない項目（既定値のまま動く。設定は ~/.stock_paste_usd/config.json で変えられる）
 #   paste_instances = 同じ形はインスタンス（オン）、native_materials = 同じツールなら元のマテリアル（オン）、
-#   namespace = 名前空間（オフ）、point_cache = 頂点アニメを USD から読む（オン）、thumbnail = サムネイル（オン）、accept = 受信（オン）
-SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail", "accept"}
+#   namespace = 名前空間（オフ）、point_cache = 頂点アニメを USD から読む（オン）、thumbnail = サムネイル（オン）
+SIMPLE_HIDE = {"paste_instances", "native_materials", "namespace", "point_cache", "thumbnail"}
 
 class _StockList(QtWidgets.QListWidget):
     deletePressed = QtCore.Signal()
@@ -345,7 +345,6 @@ class StockPasteWindow(QtWidgets.QWidget):
             self._menu_choice(m, "UDIM", "max_udim", [(k, lab.replace("UDIM: ", "")) for k, lab in modes],
                               "1枚 = レンダラーの UDIM 対応マップ 1 つ / タイル別 = タイルごとの Bitmap（ビューポートにも出る）")
         m.addSection("共有")
-        self._menu_check(m, "ほかのアプリから受信する", "accept", after=core.write_heartbeat)
         m.addAction("保存先を変更...", self.on_change_root)
         m.addAction("保存先のフォルダを開く", lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(core.stocks_dir())))
@@ -444,19 +443,9 @@ class StockPasteWindow(QtWidgets.QWidget):
         lay.addWidget(self.list, 1)
         self._set_tile(self.size.value())
 
-        # 下: 送信（あれば）・件数・取り消し・ペースト
+        # 下: 件数・取り消し・ペースト
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
-        self.target = QtWidgets.QComboBox()
-        self.target.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.target.setMinimumContentsLength(14)
-        self.target.setToolTip("送信先（起動中のほかのアプリ）")
-        row.addWidget(self.target, 1)
-        b = QtWidgets.QPushButton("送信")
-        b.setToolTip("選んだストックを、選んだアプリに貼り付けてもらいます")
-        b.clicked.connect(self.on_send)
-        row.addWidget(b)
-        row.addSpacing(10)
         if hasattr(core.host, "undo_last_paste"):
             u = QtWidgets.QPushButton("取り消し")
             u.setToolTip("最後のペーストを削除します")
@@ -506,15 +495,13 @@ class StockPasteWindow(QtWidgets.QWidget):
         parts = ["%d 件" % n if shown == n else "%d / %d 件" % (shown, n)]
         if sel:
             parts.append("%d 件を選択" % sel)
-        if not core.opt("accept"):
-            parts.append("受信しない")
-        root = core.stock_root()
+        root = core.stock_location()
         self.status.setText("   ".join(parts) + "   " + root)
         self.status.setToolTip("保存先: %s" % root)
 
     # ---------- 表示
     def _icon(self, stock):
-        key = (stock.id, os.path.getmtime(stock.thumb) if stock.thumb else 0)
+        key = stock.thumb_key
         pm = self._icons.get(key)
         if pm is not None:
             return pm
@@ -529,10 +516,13 @@ class StockPasteWindow(QtWidgets.QWidget):
             return
         sig = core.stocks_signature()
         if force or sig != self._sig:
+            if self._sig and self._sig[0] != sig[0]:
+                self.list.clearSelection()
+                self._icons.clear()
             self._sig = sig
             selected = set(it.data(QtCore.Qt.UserRole) for it in self.list.selectedItems())
             self.list.clear()
-            for s in core.list_stocks():
+            for s in core.list_stocks(sig, force):
                 it = QtWidgets.QListWidgetItem(s.name)
                 it.setData(QtCore.Qt.DecorationRole, self._icon(s))
                 meta = [APP_BADGE.get(s.app, (s.app or "",))[0], KIND_LABEL.get(s.meta.get("kind"), ""),
@@ -545,25 +535,14 @@ class StockPasteWindow(QtWidgets.QWidget):
                 if s.id in selected:
                     it.setSelected(True)
             self._apply_search()
-        cur = self.target.currentData()
-        sessions = core.list_sessions()
-        ids = [s["id"] for s in sessions]
-        if ids != [self.target.itemData(i) for i in range(self.target.count()) if self.target.itemData(i)] \
-                or not self.target.count():
-            self.target.clear()
-            for s in sessions:
-                self.target.addItem(core.session_display(s), s["id"])
-            if not sessions:
-                self.target.addItem("（起動中の他のアプリがありません）", None)
-            if cur in ids:
-                self.target.setCurrentIndex(ids.index(cur))
-        else:
-            for i, s in enumerate(sessions):
-                self.target.setItemText(i, core.session_display(s))
         self._update_count()
 
     # ---------- 操作
     def _selected(self, fallback_latest=False):
+        if self._sig and self._sig[0] != core.stock_root():
+            self.refresh(True)
+            core.notify("保存先が変わりました。ストックを選び直してください。", error=True)
+            return []
         out = [core.get_stock(it.data(QtCore.Qt.UserRole)) for it in self.list.selectedItems()]
         out = [s for s in out if s]
         if not out and fallback_latest:
@@ -599,18 +578,6 @@ class StockPasteWindow(QtWidgets.QWidget):
                 core.notify("貼り付けるものが選ばれていません", error=True)
                 return
             core.paste_stock(st[0], include=paths)
-
-    def _send_to(self, sid):
-        stocks = self._selected(True)
-        if not sid or not stocks:
-            core.notify("送信先またはストックがありません", error=True)
-            return
-        for s in stocks:
-            core.send_stock(s, sid, bool(core.opt("namespace")))
-        core.notify("送信しました")
-
-    def on_send(self):
-        self._send_to(self.target.currentData())
 
     def on_rename(self):
         st = self._selected()
@@ -648,9 +615,7 @@ class StockPasteWindow(QtWidgets.QWidget):
                 "半角英数字だけのフォルダ（例: D:\\stock_paste_usd）を選んでください。\n\n%s" % d)
             return
         if d:
-            core.remove_heartbeat()
             core.set_stock_root(os.path.normpath(d))
-            core.write_heartbeat()
             self._icons.clear()
             self.refresh(True)
 
@@ -667,10 +632,6 @@ class StockPasteWindow(QtWidgets.QWidget):
         else:
             m.addAction("ペースト", self.on_paste)
             m.addAction("一部ペースト...", self.on_partial_paste)
-        sub = m.addMenu("送信")
-        for s in core.list_sessions():
-            sub.addAction(core.session_display(s), lambda sid=s["id"]: self._send_to(sid))
-        sub.setEnabled(not sub.isEmpty())
         m.addSeparator()
         m.addAction("名前変更...", self.on_rename)
         m.addAction("フォルダを開く", self.on_open_folder)

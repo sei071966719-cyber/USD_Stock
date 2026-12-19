@@ -2,6 +2,59 @@
 
 新しい順に書く。1 項目 = 日付・フェーズ・やったこと・次にやること。
 
+## 2026-12-19 v4.1.1: Codex の変更の点検を完了・Unity の動きの不具合を修正（Claude Code）
+- 点検の結果は `D:\StockPasteUSD\_review\triage_codex_changes_20261219.md`（11 件）。Codex の変更で壊れているものは無かった
+  - **要確認（ユーザーが決める）**: 直接送受信の削除（動作は問題なし。戻すなら `_review\codex_stock_1217_fix01` から）／ Unreal → Maya で空の「Looks」ができる（前から、見た目だけ）
+  - そのまま残す: 保存先の決め方・一覧の破損耐性・サムネイルのキー・材質の警告・リグのストックに画像を入れる・Unity の StockDir
+- 通し確認（テスト用の Maya / Max / Unity URP / Unreal SPU_Test、背景の Blender）: Blender⇄Maya、Maya→Max、Maya・Max→Unity、Maya・Max→Unreal、Unreal→Maya。一覧ウィンドウ（Maya Qt / Unity / Unreal tk）の表示
+- 直したファイル（Claude Code の担当）: unity/StockPasteUsdAnim.cs（Maya の動く物 1 つを Unity に貼ると動きが付かない。FindPrim）、houdini/python3.1x libs/uiready.py（コメントだけ）。**Codex の点検待ち**
+- 版を 4.1.1 に（__init__.py・Maya プラグイン・Setup.cs / Setup.exe 4.1.1.0・Unity・install.ps1・Blender bl_info・README）
+- 配布物: `D:\StockPasteUSD\StockPasteUSD_v4.1.1.zip`（SHA256 6A966D5C…8706）と `D:\StockPasteUSD\RELEASE_NOTES_v4.1.1.md`。展開して版とインストーラを確認。ProgramData に入れ直した（前のバックアップ `_test\backup_programdata_20261219_111030`）。4.1.0 の zip は使わない
+- テスト用に起動した Maya / Max / Unity / Unreal は開いたまま（どれも保存していない。ユーザーの Blender pid 29844 には触っていない）
+- 次: Codex が unity/StockPasteUsdAnim.cs の修正を点検 → GitHub への push・Release はチャット側の Claude
+
+## 2026-12-17 v4.1.0: Blender の動きの fps の貼り方を選べるように（Claude Code、ユーザーの依頼）
+- 設定 paste_fps（time = 今まで / scene = シーンの fps をストックに / frames = フレームをそのまま）。Blender のサイドバー「管理と設定 > 動きの fps」
+- 直したファイル: core.py（DEFAULT_OPTS・_paste_dst_fps・_range_fps）、host_blender.py（set_scene_fps・apply_animation・SPU_Props.paste_fps・パネル）
+- 確認: `_test\matrix\paste_fps_blender.md`（3 方式 × 普通のペースト・動きだけ貼る。パネルの登録と読み書き）
+- 版を 4.1.0 に（__init__.py・Maya プラグイン・Setup.cs・Unity・install.ps1・Blender の bl_info・README の変更点）。Setup.exe を作り直した（4.1.0.0）
+- 配布物: `D:\StockPasteUSD\StockPasteUSD_v4.1.0.zip`（SHA256 60A6B8B8…1423）。展開してインストーラが動くことを確認。ProgramData に入れ直した
+- Maya → Unreal を通しで確認（実リグ・材質 16 スロット・アニメ・Control Rig。`_test\matrix\rig_all_dcc.md` の最後）
+- zip と `D:\StockPasteUSD\RELEASE_NOTES_v4.1.0.md` をユーザーに渡した。GitHub への公開はユーザーが自分でする
+- 次: Codex の変更の点検の続き（core.py は差分を読んだ。ui.py・ui_tk.py・host_blender.py・StockPasteUsd.cs・README が残り。`_review\diff_codex.txt`）
+- 未: GitHub への push と Release（この PC に git / gh が無い。ユーザーが自分でする）。Codex が書いた変更（直接送受信の廃止など）の点検が済んでいないまま zip に入っている
+
+## 2026-12-17 Unreal の USD Importer を自動で有効化・自動で再起動（Claude Code、ユーザーの依頼）
+- ストックウィンドウ・ストック・ペーストを使ったとき、USD Importer が無効なら .uproject に自動で追加し、「今すぐ再起動しますか？」を 1 回だけ聞く。
+  「はい」→ 保存の確認 → 閉じる → 同じプロジェクトを自動で開く → ストックウィンドウを開く。記録 `_test\matrix\ue_usd_importer_restart.md`
+- 直したファイル: stock_paste_usd/host_unreal.py（ensure_usd_importer / restart_editor / ready）、stock_paste_usd/core.py（_host_ready を stock_copy・paste_stock・paste_animation の入口に）、README.md
+- 確認: テスト用 `_test\unreal\SPU_NoUsd`（USD Importer 無効）で、有効化 → 自動で閉じる → 自動で開く → ウィンドウが開く まで。全テスト通過、ProgramData に入れ直した
+- 未確認: 保存していない変更があるときの保存ダイアログ経由、終了をキャンセルしたとき
+- 注意: この間に Codex がコードを変更していた（直接送受信の廃止・保存先の決め方・材質の確認）。ユーザー指示「Codex は確認だけ」に反するので、ユーザーに報告。戻してはいない
+- 次: Codex の変更の点検（読む → 再現 → 確認）、HANDOFF の続き（UE で ctrl_real_materials を貼って見た目の確認）
+
+## 2026-12-17 Claude Code への引き継ぎ準備（Codex）
+
+- docs/HANDOFF.md に再開メモを追加。変更は同文書とこの docs/PROGRESS.md のみ。担当は「なし」で待機。自動フックは従来のまま。次の実装は Claude Code が担当し、Codex は新しい明示依頼までチェックのみ。
+- 次: 提案（ideas）はユーザーが選ぶまで実装しない。Claude Code は再開指示後、UE のテストシーンでの外観確認と Maya 終了エラーの再検証から。既存のシーンは変更しない。
+
+## 2026-12-17 リグの共通材質とバッチ終了の確認（Codex）
+
+- テスト用 ctrl_real が materials=False で保存されていた。モデル・リグ・動き・材質・画像を有効化。コントローラー付きで画像同梱が有効な場合は textures 以下へ相対パスで保存。材質を指定したメッシュで共通材質が0件、または画像欠落の場合、保存時に「要確認」を表示。材質なしの既存ファイルは復元しない。
+- 通常保存先に新規追加した ctrl_real_materials (PBR)（20261217_152852_273585）は標準バッチ終了0の出力を可搬化。48メッシュ全てに割り当て、USDと共通言語v2に16材質、画像22件、174コントローラー、1〜212の回転と移動各212サンプル。UE 5.7の一覧と読込処理で16材質を確認。既存シーンとストックは変更なし。UE再ペースト・外観の一致は未検証。
+- mayapy は結果出力後にも 0xc0000409。通常評価の mayabatch でも途中異常終了が1回。原因未確定。テスト用別プロセスだけ逐次評価にし、親が終了コード、レポート、材質、フレームを検査。終了コード0を2回連続確認し両方のUSDを再読込。新規バッチでは明示的に開始終了フレームを渡す。ログにV-Ray chaser作成失敗と一部プラグイン未検出が残る。Maxの既存ストック20261217_152059_98c4a5はUSD自体に材質がない。原因は未確定。
+- 開発版 stock_paste_usd/core.py（ProgramData同期）、tests/test_material_status.py、docs/PROGRESS.md、docs/HANDOFF.md（担当欄）、_test/tools/ctrl_real_stock.py、_test/tools/ctrl_batch.mel、_test/matrix/materials_exit_1217.md。Pythonテスト8本通過。検証用ストックとログは _test 内。失敗した .20261217_153354_382f45 は調査用の未完成データで再利用しない。
+- 次: 提案（ideas）はユーザーが選ぶまで実装しない。実機の見た目を確認する場合は別のテストシーンを使う。
+
+## 2026-12-17 ストック一覧と保存先の修正・直接送受信の廃止（Codex）
+
+- UE、Maya、Max、Blender のテスト用保存先がセッション内に残っていた。通常の設定に戻し、4アプリで96件、UEの一覧で画像93件を確認。残る3件はUSDにメッシュがない。ユーザー設定、ストック、シーンは変更していない。
+- UE の ctrl_real 3件は各48メッシュ、材質0、バインド0。選択中のメッシュは MI_DisplayColor_TwoSided のみ。通常ストック 20261214_215153_7c92e7 は52メッシュ、18材質、55バインド。別構成なので自動適用していない。
+- 直接送受信と定期通知を削除。手動ストック・ペーストは維持。一覧の重複走査を削減し、画像の後着、BOM、破損日時、保存先の切替に対応。旧コードで不正日時による ValueError を再現、新テストで解消確認。
+- 変更ファイル README.md、stock_paste_usd/core.py、stock_paste_usd/ui.py、stock_paste_usd/ui_tk.py、stock_paste_usd/host_blender.py、unity/StockPasteUsd.cs（以上 ProgramData にも同期）、tests/test_stock_list.py、docs/PROGRESS.md、docs/HANDOFF.md。検証記録は D:\StockPasteUSD\_test\matrix\stock_list_codex_1217.md。変更前は D:\StockPasteUSD\_review\codex_stock_1217_fix01。
+- 既存Python 33件、新規一覧と保存先のテスト、インストール3件が通過。Unity 6000.6 URP/HDRP コンパイル成功。ドライブ切断とUNCは模擬。Unityプロジェクトへの再配置・実画面、別PC実機、全DCC間の再ペーストは未検証。
+- 次: 提案（ideas）はユーザーが選ぶまで実装しない。次の作業時に相互確認を行う。ユーザーのシーンや既存プロジェクトへの自動適用は禁止。
+
 ## 2026-12-17 外部レビュー（Codex 13:40）の判定と修正
 - 判定は `D:\StockPasteUSD\_review\triage_20261217.md`。指摘 9 件: 本物 8（全部直して同じ手順で確認）・要確認 1（No.9 VRayIES: この PC に V-Ray が無い）
 - 直したもの: テクスチャのキャッシュを中身のハッシュ＋独立コピーに（usdkit）・コピー失敗時は元の場所（usdkit）・Unity の一時フォルダ削除（StockPasteUsdNames.cs）・

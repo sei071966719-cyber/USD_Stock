@@ -91,6 +91,8 @@ def owner_hwnd():
 
 
 def show_window():
+    if not ensure_usd_importer("window"):      # 無効なら有効にして再起動（開き直したらこの画面を開く）
+        return None
     from . import ui_tk
     return ui_tk.show_window()
 
@@ -173,6 +175,8 @@ def export_usd(path, o):
     選択アクターのスタティックメッシュを 1 つずつ USD に書き出し、配置（トランスフォーム）を付けて 1 つのステージにまとめる。
     UE は左手系なので、行列は Y を反転して右手系（USD）に直す。
     """
+    if not ensure_usd_importer("window"):
+        raise RuntimeError("USD Importer が使えるのはエディタの再起動のあとです")
     from pxr import Gf, Usd, UsdGeom
 
     comps = _mesh_components()
@@ -1095,9 +1099,8 @@ def import_usd(path, mats, o):
                 pass
         task.options = opts
     except Exception:
-        if enable_usd_importer(ask=True):
-            raise RuntimeError("USD Importer を有効にしました。エディタを再起動してからもう一度ペーストしてください")
-        raise RuntimeError("USD Importer プラグインが有効になっていません（Edit > Plugins > USD Importer）")
+        ensure_usd_importer("window")
+        raise RuntimeError("USD Importer が使えるのはエディタの再起動のあとです。開き直してからもう一度ペーストしてください")
     actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     before = set(a.get_path_name() for a in actor_sub.get_all_level_actors())
     tm = [("start", time.time())]
@@ -1803,34 +1806,169 @@ def usd_importer_enabled():
         return hasattr(unreal, "UsdStageImportOptions")
 
 
-def enable_usd_importer(ask=True):
-    """プロジェクトの .uproject に USD Importer を足す（元のファイルは .bak_stockpaste に残す）。戻り値: 書き換えたら True"""
+def _dialog(title, msg, kind):
+    return unreal.EditorDialog.show_message(title, msg, kind)
+
+
+def _enable_in_uproject():
+    """プロジェクトの .uproject で USD Importer（と Python）を有効にする（元のファイルは .bak_stockpaste に残す）。
+    戻り値: 書き換えたら True（もう有効と書いてあれば False）"""
     import json
     path = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
-    if ask:
-        r = unreal.EditorDialog.show_message(
-            "Stock Paste USD",
-            "このプロジェクトでは「USD Importer」プラグインが無効です。\n有効にしますか？（.uproject に追加します。エディタの再起動が必要です）",
-            unreal.AppMsgType.YES_NO)
-        if r != unreal.AppReturnType.YES:
-            return False
     with open(path, encoding="utf-8-sig") as f:
         data = json.load(f)
     plugins = data.setdefault("Plugins", [])
+    changed = False
     for name in ("USDImporter", "PythonScriptPlugin"):
         e = next((p for p in plugins if p.get("Name") == name), None)
         if e is None:
             plugins.append({"Name": name, "Enabled": True})
-        else:
+            changed = True
+        elif not e.get("Enabled"):
             e["Enabled"] = True
+            changed = True
+    if not changed:
+        return False
     bak = path + ".bak_stockpaste"
     if not os.path.exists(bak):
         import shutil
         shutil.copy2(path, bak)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent="\t", ensure_ascii=False)
-    unreal.EditorDialog.show_message("Stock Paste USD", "USD Importer を有効にしました。エディタを再起動してください。", unreal.AppMsgType.OK)
+    core.log("USD Importer を有効にしました（%s。元のファイルは .bak_stockpaste）" % path)
     return True
+
+
+def ensure_usd_importer(resume="window"):
+    """USD Importer が使えれば True。使えなければ、.uproject で有効にして（聞かない）、再起動するかだけ聞く。
+    プラグインはエディタの起動時にしか読み込めない（Python からその場で読み込む方法は無い。UE 5.7.4 で
+    PluginBlueprintLibrary を確認）ので、再起動は避けられない。再起動は restart_editor が自動で行う"""
+    if usd_importer_enabled():
+        return True
+    try:
+        _enable_in_uproject()
+    except Exception as e:
+        _dialog(
+            "Stock Paste USD",
+            "USD Importer を有効にできませんでした: %s\n「編集 > プラグイン」で「USD Importer」をオンにして、エディタを再起動してください。" % e,
+            unreal.AppMsgType.OK)
+        return False
+    r = _dialog(
+        "Stock Paste USD",
+        "Stock Paste USD に必要な「USD Importer」プラグインを、このプロジェクトで有効にしました。\n"
+        "使えるようになるのはエディタの再起動のあとです。今すぐ再起動しますか？\n\n"
+        "（保存していない変更は、先に保存するか確認します。開き直したら、続きの画面を自動で開きます）",
+        unreal.AppMsgType.YES_NO)
+    if r == unreal.AppReturnType.YES:
+        restart_editor(resume)
+    else:
+        core.log("USD Importer は次にエディタを開いたときから使えます")
+    return False
+
+
+def enable_usd_importer(ask=True):
+    """互換用（前の版のメニュー）"""
+    return ensure_usd_importer()
+
+
+def ready():
+    """core._host_ready から: ストック・ペーストの前に USD Importer を確かめる（無ければ有効にして再起動を勧める）"""
+    return ensure_usd_importer("window")
+
+
+_RESUME_FILE = "StockPasteUSD_restart.json"
+
+
+def _resume_path():
+    return os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()), _RESUME_FILE)
+
+
+def restart_editor(resume=None):
+    """保存の確認 → エディタを閉じる → 同じプロジェクトを開き直す。
+    閉じるのを待って開き直すのは、別に起動した PowerShell（画面なし）。エディタが 10 分以内に閉じなければ何もしない。
+    閉じるのをキャンセルしたら、目印のファイルを消して開き直さない"""
+    import json
+    import subprocess
+    import sys
+    if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages_with_dialog(True, True):
+        core.log("再起動をやめました（保存がキャンセルされました）")
+        return False
+    exe = sys.executable
+    if not os.path.basename(exe).lower().startswith("unrealeditor"):
+        exe = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.engine_dir()), "Binaries", "Win64", "UnrealEditor.exe")
+    proj = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
+    flag = _resume_path()
+    os.makedirs(os.path.dirname(flag), exist_ok=True)
+    with open(flag, "w", encoding="utf-8") as f:
+        json.dump({"resume": resume, "pid": os.getpid(), "time": time.time()}, f)
+    import base64
+    q = lambda s: "'" + str(s).replace("'", "''") + "'"
+    wait = ("$p = Get-Process -Id %d -ErrorAction SilentlyContinue; if ($p) { [void]$p.WaitForExit(600000) }; "
+            "if ((Test-Path -LiteralPath %s) -and -not (Get-Process -Id %d -ErrorAction SilentlyContinue)) "
+            "{ Start-Process -FilePath %s -ArgumentList ('\"' + %s + '\"') }") % (os.getpid(), q(flag), os.getpid(), q(exe), q(proj))
+    enc = base64.b64encode(wait.encode("utf-16-le")).decode("ascii")
+    # 待つ側は WMI（Win32_Process.Create）で起動する。エディタから普通に起動した子プロセスは、エディタが閉じるときに
+    # 一緒に終わる（2026-12-17 UE 5.7.4 で確認: 待つ PowerShell が残らず、開き直さなかった）
+    launch = ("Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="
+              "'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand %s'} | Out-Null") % enc
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", launch],
+                       creationflags=0x08000000, timeout=60)      # CREATE_NO_WINDOW
+    if r.returncode != 0:
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
+        _dialog("Stock Paste USD", "自動で再起動できませんでした。エディタを閉じて、もう一度開いてください。", unreal.AppMsgType.OK)
+        return False
+    # 閉じるのがキャンセルされた（60 秒たってもまだ動いている）ら、目印を消す → あとで閉じても開き直さない
+    t0 = time.time()
+    state = {}
+
+    def watch(dt):
+        if time.time() - t0 > 60:
+            try:
+                os.remove(flag)
+            except OSError:
+                pass
+            unreal.unregister_slate_post_tick_callback(state["h"])
+    state["h"] = unreal.register_slate_post_tick_callback(watch)
+    core.log("エディタを再起動します")
+    unreal.SystemLibrary.quit_editor()
+    return True
+
+
+def _resume_after_restart():
+    """restart_editor で開き直したとき: 目印を消し、続きの画面（ストックウィンドウ）を開く"""
+    import json
+    p = _resume_path()
+    if not os.path.isfile(p):
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+    if not usd_importer_enabled():
+        return
+    core.log("USD Importer を有効にして再起動しました")
+    if data.get("resume") != "window":
+        return
+    t0 = time.time()
+    state = {}
+
+    def later(dt):
+        if time.time() - t0 < 2.0:          # エディタの画面ができてから開く
+            return
+        unreal.unregister_slate_post_tick_callback(state["h"])
+        try:
+            show_window()
+        except Exception as e:
+            core.log("ストックウィンドウを開けません: %s" % e)
+    state["h"] = unreal.register_slate_post_tick_callback(later)
 
 
 # --------------------------------------------------------------------------------------
@@ -1845,7 +1983,7 @@ def startup():
                  ("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()"),
                  ("最新のストックをペースト", "import stock_paste_usd.core as c; c.paste_latest()")]
         if not usd_importer_enabled():
-            items.append(("USD Importer を有効にする（要再起動）", "import stock_paste_usd.host_unreal as h; h.enable_usd_importer(ask=False)"))
+            items.append(("USD Importer を有効にする（自動で再起動）", "import stock_paste_usd.host_unreal as h; h.ensure_usd_importer()"))
         for i, (lab, code) in enumerate(items):
             e = unreal.ToolMenuEntry(name="StockUSD_%d" % i, type=unreal.MultiBlockType.MENU_ENTRY)
             e.set_label(lab)
@@ -1855,3 +1993,7 @@ def startup():
     except Exception as e:
         unreal.log_warning("[StockPasteUSD] メニューを作れません: %s" % e)
     core.init(__import__(__name__, fromlist=["x"]))
+    try:
+        _resume_after_restart()
+    except Exception as e:
+        unreal.log_warning("[StockPasteUSD] 再起動のあとの処理に失敗: %s" % e)
