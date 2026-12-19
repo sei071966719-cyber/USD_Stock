@@ -1,0 +1,62 @@
+// Unity のストックとペーストの速度（C# の文。tests/dcc/run_speed.py が dcc-mcp の Unity ブリッジで流す）
+// テスト用プロジェクト（__TESTROOT__ の中）でなければ何もしない。測るために作ったストックは最後に消す
+var proj = System.IO.Path.GetFullPath(Application.dataPath + "/..");
+var testRoot = System.IO.Path.GetFullPath(@"__TESTROOT__").TrimEnd('\\') + "\\";
+if (!proj.Replace('/', '\\').StartsWith(testRoot, System.StringComparison.OrdinalIgnoreCase)) return "SKIP unity テスト用プロジェクトではない: " + proj;
+const string STOCKS = @"__STOCKS__";
+var OUT = @"__OUT__"; var TAG = "__TAG__"; var OPS = "__OPS__";
+var F = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public;
+var asms = System.AppDomain.CurrentDomain.GetAssemblies();
+var core = asms.Select(a => a.GetType("StockPasteUsd.Core")).First(t => t != null);
+var exp = asms.Select(a => a.GetType("StockPasteUsd.Exporter")).First(t => t != null);
+var oldRoot = SessionState.GetString("StockPasteUSD.RootOverride", "");
+SessionState.SetString("StockPasteUSD.RootOverride", STOCKS);
+var sb = new System.Text.StringBuilder();
+var laps = new List<string>();
+Application.LogCallback cb = (msg, st, type) => { if (msg.StartsWith("[StockPasteUSD] 時間") || msg.StartsWith("[StockPasteUSD] ストック")) laps.Add(msg); };
+Application.logMessageReceived += cb;
+var made = new List<GameObject>();
+System.Func<string, string> J = s => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+try {
+    System.Collections.IList list = (System.Collections.IList)core.GetMethod("List", F).Invoke(null, null);
+    System.Func<string, object> Get = id => { foreach (var m in list) if ((string)m.GetType().GetField("id").GetValue(m) == id) return m; return null; };
+    var warm = Get("20261219_110515_8ef0f0");
+    if (warm != null) { var w = (GameObject)core.GetMethod("Paste", F).Invoke(null, new[] { warm }); if (w) made.Add(w); }
+    foreach (var id in "__IDS__".Split(','))
+    {
+        var m = Get(id);
+        if (m == null) { sb.Append("SPEED unity " + id + " ないストック\n"); continue; }
+        // 初めて貼るときと同じにする: テスト用プロジェクトの中の、そのストックの取り込み先を消しておく（画像・USD の取り込みから測る）
+        AssetDatabase.DeleteAsset("Assets/StockPasteUSD/stocks/" + id);
+        // エディターを開き直した直後と同じにする（前の貼り付けで覚えた画像の使い方を消す）
+        var want = asms.Select(a => a.GetType("StockPasteUsd.MaterialBuilder")).First(t => t != null).GetField("Want", F);
+        if (want != null && "__CLEARWANT__" != "0") ((System.Collections.IDictionary)want.GetValue(null)).Clear();
+        laps.Clear();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var go = (GameObject)core.GetMethod("Paste", F).Invoke(null, new[] { m });
+        var tp = sw.Elapsed.TotalSeconds;
+        if (go) made.Add(go);
+        var stages = string.Join(" | ", laps);
+        System.IO.File.AppendAllText(OUT, "{\"host\": \"unity\", \"tag\": " + J(TAG) + ", \"stock\": " + J(id) + ", \"op\": \"paste\", \"total\": " + tp.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + ", \"laps\": " + J(stages) + "}\n");
+        sb.Append("SPEED unity " + id + " paste " + tp.ToString("0.00") + "s " + stages + "\n");
+        if (OPS.Contains("stock") && go)
+        {
+            var before = new HashSet<string>(System.IO.Directory.GetDirectories(System.IO.Path.Combine(STOCKS, "stocks")));
+            Selection.objects = new UnityEngine.Object[] { go };
+            laps.Clear();
+            sw.Restart();
+            exp.GetMethod("StockSelection", F).Invoke(null, null);
+            var ts = sw.Elapsed.TotalSeconds;
+            foreach (var d in System.IO.Directory.GetDirectories(System.IO.Path.Combine(STOCKS, "stocks")))
+                if (!before.Contains(d) && System.IO.Path.GetFileName(d).StartsWith("20")) { try { System.IO.Directory.Delete(d, true); } catch { } }
+            System.IO.File.AppendAllText(OUT, "{\"host\": \"unity\", \"tag\": " + J(TAG) + ", \"stock\": " + J(id) + ", \"op\": \"stock\", \"total\": " + ts.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + ", \"laps\": " + J(string.Join(" | ", laps)) + "}\n");
+            sb.Append("SPEED unity " + id + " stock " + ts.ToString("0.00") + "s\n");
+        }
+    }
+} catch (System.Exception e) { sb.Append("ERROR " + (e.InnerException ?? e) + "\n"); }
+finally {
+    Application.logMessageReceived -= cb;
+    foreach (var g in made) if (g) UnityEngine.Object.DestroyImmediate(g);
+    SessionState.SetString("StockPasteUSD.RootOverride", oldRoot);
+}
+return sb.ToString();

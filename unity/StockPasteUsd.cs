@@ -28,7 +28,7 @@ namespace StockPasteUsd
     [InitializeOnLoad]
     public static class Core
     {
-        public const string Version = "4.1.1";
+        public const string Version = "4.3.1";
         const string AssetRoot = "Assets/StockPasteUSD";
         static UnityEditor.PackageManager.Requests.ListRequest _list;
         static bool _checked;
@@ -422,8 +422,9 @@ namespace StockPasteUsd
             if (MaterialStock.IsMaterialStock(m)) return MaterialStock.Paste(m);
             if (!ProjectPathOk()) return null;
             if (m.kind == "animation") return PasteAnimation(m);
-            var root = StockRoot();
-            var src = Path.Combine(root, "stocks", m.id);
+            // 一覧を読んだ場所から貼る（一覧のあとで保存先が変わっても、表示中のストックを貼る。2026-12-19 自動レビュー No.4 で再現）
+            var src = StockDir(m);
+            var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(src)));
             var file = string.IsNullOrEmpty(m.file) ? "stock.usdc" : m.file;
             if (!File.Exists(Path.Combine(src, file))) { Debug.LogError("[StockPasteUSD] ファイルが見つかりません: " + src); return null; }
             var dstDir = AssetRoot + "/stocks/" + m.id;
@@ -473,6 +474,9 @@ namespace StockPasteUsd
             Lap("まとめ");
             // 「USD のルート」の設定を .meta に先に書いておく（あとから切り替えると、大きなファイルを 2 回読み込むことになる）
             PrepareUsdRootMeta(assetPath);
+            // 画像の使い方（sRGB / リニア / ノーマル）を先に決めておく: 下の Refresh が 1 回で正しい設定で読み込む（決めないと 2 回読み込む）
+            try { MaterialBuilder.PrepareTextureRoles(dstDir); }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] テクスチャの使い方を先に決められません（読み込みが 2 回になることがあります）: " + e.Message); }
             AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
             AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
             var imp = AssetImporter.GetAtPath(assetPath);
@@ -1407,12 +1411,17 @@ namespace StockPasteUsd
             if (prefab == null)
                 prefab = AssetDatabase.LoadAllAssetsAtPath(assetPath).OfType<GameObject>().FirstOrDefault(g => g.transform.parent == null);
             if (prefab == null) return null;
+            // 段階ごとの時間（ログの「時間（配置）」。速さを測る tests/dcc/run_speed.py が読む）
+            var sw = System.Diagnostics.Stopwatch.StartNew(); var lap = new List<string>();
+            Action<string> Lap = n => { lap.Add(n + " " + sw.Elapsed.TotalSeconds.ToString("0.00") + "s"); sw.Restart(); };
             var go = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
             if (go == null) go = UnityEngine.Object.Instantiate(prefab);
             UsdNames.DecodeNames(go);              // 半角にして読んだ全角の名前を元に戻す
             go.name = name;
+            Lap("置く");
             try { MaterialBuilder.Apply(go, Path.GetDirectoryName(assetPath).Replace('\\', '/')); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] マテリアルを組み直せませんでした: " + e); }
+            Lap("マテリアル");
             // FBX と同じ向きにする（Maya の正面 +Z → Unity の正面 +Z。旧パッケージ側と同じ）
             if (PrefabUtility.IsPartOfPrefabInstance(go)) PrefabUtility.UnpackPrefabInstance(go, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
             try { int nm = UsdNames.DecodeMeshNames(go, Path.GetDirectoryName(assetPath).Replace('\\', '/')); if (nm > 0) Debug.Log("[StockPasteUSD] 全角のメッシュ名・ブレンドシェイプ名を戻しました: " + nm + " メッシュ"); }
@@ -1424,21 +1433,26 @@ namespace StockPasteUsd
             }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] 同じ形のメッシュを共有にできませんでした: " + e.Message); }
             FaceLikeFbx(go);
+            Lap("名前・共有・向き");
             if (MaterialBuilder.Humanoid)
             {
                 try { HumanoidBuilder.Apply(go, Path.GetDirectoryName(assetPath).Replace('\\', '/')); }
                 catch (Exception e) { Debug.LogWarning("[StockPasteUSD] Humanoid を作れませんでした: " + e.Message); }
+                Lap("Humanoid");
             }
             ApplyAnimation(go, Path.GetDirectoryName(assetPath).Replace('\\', '/'));
+            Lap("アニメーション");
             try { LightBuilder.Apply(go, Path.GetDirectoryName(assetPath).Replace('\\', '/')); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] ライトを作れませんでした: " + e); }
+            Lap("ライト");
+            Debug.Log("[StockPasteUSD] 時間（配置）: " + string.Join(" / ", lap));
             Undo.RegisterCreatedObjectUndo(go, "Stock Paste USD");
             Selection.activeGameObject = go;
             Debug.Log("[StockPasteUSD] ペーストしました: " + name);
             return go;
         }
 
-        [MenuItem("Stock USD/最新のストックをペースト")]
+        [MenuItem("Stock USD/Paste Latest")]
         static void PasteLatest()
         {
             var l = List();
@@ -1454,7 +1468,7 @@ namespace StockPasteUsd
         static UnityEditor.PackageManager.Requests.AddRequest _req;
         static bool _triedGit;
 
-        [MenuItem("Stock USD/lilToon をこのプロジェクトに追加")]
+        [MenuItem("Stock USD/Install lilToon")]
         public static void Install()
         {
             if (MaterialBuilder.LilShader() != null) { EditorUtility.DisplayDialog("Stock Paste USD", "lilToon はすでに入っています。", "OK"); return; }
@@ -1538,7 +1552,7 @@ namespace StockPasteUsd
         {
             var w = CreateInstance<PartialPasteWindow>();
             w._m = m;
-            w.titleContent = new GUIContent("一部だけ貼る - " + m.name);
+            w.titleContent = new GUIContent("Selective Paste - " + m.name);
             try { w._rows = Core.ListPrims(Core.UsdPathOf(m)); }
             catch (Exception e) { w._rows = new List<(string, int, int, bool)>(); Debug.LogWarning("[StockPasteUSD] 階層を読めません: " + e.Message); }
             w.minSize = new Vector2(420, 480);
@@ -1548,8 +1562,8 @@ namespace StockPasteUsd
         void OnGUI()
         {
             if (_m == null) { Close(); return; }
-            EditorGUILayout.LabelField("貼り付けるものにチェック（親を選ぶと中身もすべて入ります）", EditorStyles.wordWrappedLabel);
-            _filter = EditorGUILayout.TextField("絞り込み", _filter);
+            EditorGUILayout.LabelField("Select items to paste. Selecting a parent includes its children.", EditorStyles.wordWrappedLabel);
+            _filter = EditorGUILayout.TextField("Filter", _filter);
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
             foreach (var r in _rows)
             {
@@ -1559,17 +1573,17 @@ namespace StockPasteUsd
                 EditorGUILayout.BeginHorizontal();
                 GUILayout.Space(16 * r.depth);
                 EditorGUI.BeginDisabledGroup(parentOn);
-                bool v = EditorGUILayout.ToggleLeft(leaf + (r.hidden ? "（非表示）" : "") + "  (" + r.meshes + ")", parentOn || _on.Contains(r.path));
+                bool v = EditorGUILayout.ToggleLeft(leaf + (r.hidden ? " (Hidden)" : "") + "  (" + r.meshes + ")", parentOn || _on.Contains(r.path));
                 EditorGUI.EndDisabledGroup();
                 if (!parentOn) { if (v) _on.Add(r.path); else _on.Remove(r.path); }
                 EditorGUILayout.EndHorizontal();
             }
             EditorGUILayout.EndScrollView();
             EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("すべて解除")) _on.Clear();
+            if (GUILayout.Button("Deselect All")) _on.Clear();
             GUILayout.FlexibleSpace();
             EditorGUI.BeginDisabledGroup(_on.Count == 0);
-            if (GUILayout.Button("ペースト", GUILayout.Width(100)))
+            if (GUILayout.Button("Paste", GUILayout.Width(100)))
             {
                 var inc = _on.Where(p => !_on.Any(q => p.StartsWith(q + "/"))).ToList();
                 Close();
@@ -1587,7 +1601,7 @@ namespace StockPasteUsd
         Vector2 _scroll;
         double _last;
 
-        [MenuItem("Stock USD/Stock Paste USD ウィンドウ...")]
+        [MenuItem("Stock USD/Library…")]
         static void Open() => GetWindow<StockWindow>("Stock Paste USD");
 
         string _name = "";                  // 次のストックの名前（空なら選んだオブジェクトの名前）
@@ -1632,7 +1646,7 @@ namespace StockPasteUsd
 
         void DoChangeRoot()
         {
-            var d = EditorUtility.OpenFolderPanel("ストックの保存先（全ツール共通）", Core.StockRoot(), "");
+            var d = EditorUtility.OpenFolderPanel("Library Location (All Apps)", Core.StockRoot(), "");
             if (string.IsNullOrEmpty(d)) return;
             d = Path.GetFullPath(d);
             if (!Core.UsableRoot(d))
@@ -1657,20 +1671,20 @@ namespace StockPasteUsd
             var menu = new GenericMenu();
             if (isMat)
             {
-                menu.AddItem(new GUIContent("選択に割り当て"), false, () => MaterialStock.AssignToSelection(m));
-                menu.AddItem(new GUIContent("作るだけ"), false, () => MaterialStock.CreateOnly(m));
+                menu.AddItem(new GUIContent("Assign"), false, () => MaterialStock.AssignToSelection(m));
+                menu.AddItem(new GUIContent("Create Only"), false, () => MaterialStock.CreateOnly(m));
             }
             else
             {
-                menu.AddItem(new GUIContent(isAnim ? "選択中のキャラに付ける" : "ペースト"), false, () => Core.Paste(m));
-                if (!isAnim) menu.AddItem(new GUIContent("一部だけ貼る..."), false, () => PartialPasteWindow.Open(m));
+                menu.AddItem(new GUIContent(isAnim ? "Apply Motion" : "Paste"), false, () => Core.Paste(m));
+                if (!isAnim) menu.AddItem(new GUIContent("Selective Paste…"), false, () => PartialPasteWindow.Open(m));
             }
             menu.AddSeparator("");
-            menu.AddItem(new GUIContent("名前変更"), false, () => { _renaming = m.id; _renameText = m.name; });
-            menu.AddItem(new GUIContent("フォルダを開く"), false, () => DoFolder(m));
-            menu.AddItem(new GUIContent("パスをコピー"), false, () => EditorGUIUtility.systemCopyBuffer = Core.UsdPathOf(m));
+            menu.AddItem(new GUIContent("Rename"), false, () => { _renaming = m.id; _renameText = m.name; });
+            menu.AddItem(new GUIContent("Open Folder"), false, () => DoFolder(m));
+            menu.AddItem(new GUIContent("Copy Path"), false, () => EditorGUIUtility.systemCopyBuffer = Core.UsdPathOf(m));
             menu.AddSeparator("");
-            menu.AddItem(new GUIContent("削除"), false, () => DoDelete(m));
+            menu.AddItem(new GUIContent("Delete"), false, () => DoDelete(m));
             menu.ShowAsContext();
         }
 
@@ -1712,7 +1726,7 @@ namespace StockPasteUsd
         {
             var app = AppOf(m);
             var label = AppBadge.TryGetValue(app, out var b) ? b[0] : app;
-            var kind = m.kind == "animation" ? "動き" : MaterialStock.IsMaterialStock(m) ? "マテリアル" : "";
+            var kind = m.kind == "animation" ? "Animation" : MaterialStock.IsMaterialStock(m) ? "Materials" : "";
             var when = new DateTime(1970, 1, 1).AddSeconds(m.created).ToLocalTime().ToString("MM/dd HH:mm");
             return string.Join("  ", new[] { label, kind, when }.Where(x => !string.IsNullOrEmpty(x)));
         }
@@ -1732,22 +1746,22 @@ namespace StockPasteUsd
         void SettingsMenu()
         {
             var menu = new GenericMenu();
-            menu.AddItem(new GUIContent("貼り付けの設定を表示"), _showSettings, () => { _showSettings = !_showSettings; EditorPrefs.SetBool("StockPasteUSD.ShowSettings", _showSettings); });
+            menu.AddItem(new GUIContent("Paste Settings"), _showSettings, () => { _showSettings = !_showSettings; EditorPrefs.SetBool("StockPasteUSD.ShowSettings", _showSettings); });
             menu.AddSeparator("");
-            menu.AddItem(new GUIContent("保存先を変更..."), false, DoChangeRoot);
-            menu.AddItem(new GUIContent("保存先のフォルダを開く"), false, () => DoFolder(null));
+            menu.AddItem(new GUIContent("Change Location…"), false, DoChangeRoot);
+            menu.AddItem(new GUIContent("Open Location"), false, () => DoFolder(null));
             menu.ShowAsContext();
         }
 
         void DrawSettings()
         {
             EditorGUI.BeginChangeCheck();
-            var mode = (MaterialBuilder.Mode)EditorGUILayout.Popup("マテリアル", (int)MaterialBuilder.MaterialMode,
-                new[] { "自動（キャラはトゥーン／背景・小物は標準 Lit）", "lilToon", "標準 Lit（URP / HDRP / Standard）", "テンプレートを複製", "内蔵トゥーン" });
-            var tmpl = (Material)EditorGUILayout.ObjectField("テンプレート", MaterialBuilder.Template, typeof(Material), false);
+            var mode = (MaterialBuilder.Mode)EditorGUILayout.Popup("Materials", (int)MaterialBuilder.MaterialMode,
+                new[] { "Auto (Toon / Lit)", "lilToon", "Standard Lit (URP / HDRP / Standard)", "Duplicate Template", "Built-in Toon" });
+            var tmpl = (Material)EditorGUILayout.ObjectField("Template", MaterialBuilder.Template, typeof(Material), false);
             var hum = EditorGUILayout.Toggle(new GUIContent("Humanoid", "人型のキャラクターなら Humanoid の Avatar を作って Animator に付ける"), MaterialBuilder.Humanoid);
-            var inh = EditorGUILayout.Toggle(new GUIContent("非表示も読み込む", "オフなら非表示のオブジェクトは読み込まない（大きな背景で速い）"), MaterialBuilder.IncludeHidden);
-            var nat = EditorGUILayout.Toggle(new GUIContent("元のマテリアルで戻す", "Unity で作ったストックを貼るときは、元のマテリアル（同じプロジェクトなら元のアセット、別のプロジェクトなら同じシェーダーと全設定）を使う"), MaterialBuilder.NativeEnabled);
+            var inh = EditorGUILayout.Toggle(new GUIContent("Include Hidden", "オフなら非表示のオブジェクトは読み込まない（大きな背景で速い）"), MaterialBuilder.IncludeHidden);
+            var nat = EditorGUILayout.Toggle(new GUIContent("Restore Materials", "Unity で作ったストックをペーストするときは、元のマテリアル（同じプロジェクトなら元のアセット、別のプロジェクトなら同じシェーダーと全設定）を使う"), MaterialBuilder.NativeEnabled);
             if (EditorGUI.EndChangeCheck()) { MaterialBuilder.MaterialMode = mode; MaterialBuilder.Template = tmpl; MaterialBuilder.Humanoid = hum; MaterialBuilder.IncludeHidden = inh; MaterialBuilder.NativeEnabled = nat; }
         }
 
@@ -1762,11 +1776,14 @@ namespace StockPasteUsd
             if (string.IsNullOrEmpty(_name) && GUI.GetNameOfFocusedControl() != "spu_name")
             {
                 var r = GUILayoutUtility.GetLastRect();
-                GUI.Label(new Rect(r.x + 4, r.y, r.width, r.height), "ストックの名前（空欄で自動）", _metaStyle);
+                GUI.Label(new Rect(r.x + 4, r.y, r.width, r.height), "Name (optional)", _metaStyle);
             }
-            if (GUILayout.Button(new GUIContent("ストック", "選んでいる GameObject を USD にしてストックします"), EditorStyles.toolbarButton, GUILayout.Width(64))) { DoStock(); GUIUtility.ExitGUI(); }
+            if (GUILayout.Button(new GUIContent("Stock", "選んでいる GameObject を USD にしてストックします"), EditorStyles.toolbarButton, GUILayout.Width(64))) { DoStock(); GUIUtility.ExitGUI(); }
             GUILayout.Space(6);
-            if (GUILayout.Button(new GUIContent("設定"), EditorStyles.toolbarDropDown, GUILayout.Width(52))) SettingsMenu();
+            var settingsLabel = new GUIContent("Settings");
+            var settingsStyle = EditorStyles.toolbarDropDown;
+            float settingsWidth = Mathf.Ceil(settingsStyle.CalcSize(settingsLabel).x);
+            if (GUILayout.Button(settingsLabel, settingsStyle, GUILayout.Width(settingsWidth))) SettingsMenu();
             EditorGUILayout.EndHorizontal();
             // 検索
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
@@ -1784,7 +1801,7 @@ namespace StockPasteUsd
                 EditorGUILayout.HelpBox(MaterialBuilder.ToonShader() != null
                     ? "lilToon が入っていないので、キャラクターは内蔵のトゥーンで組みます。lilToon を入れると、より元のルックに近くなります。"
                     : "lilToon が入っていません（HDRP では内蔵トゥーンが使えないため標準 Lit で組みます）。", MessageType.Info);
-                if (GUILayout.Button("lilToon をこのプロジェクトに追加（Package Manager / OpenUPM）")) LilToonInstaller.Install();
+                if (GUILayout.Button("Install lilToon")) LilToonInstaller.Install();
             }
 
             // タイル
@@ -1796,7 +1813,7 @@ namespace StockPasteUsd
             int cols = Mathf.Max(1, (int)(avail / cw));
             int rows = (shown.Count + cols - 1) / cols;
             var area = GUILayoutUtility.GetRect(avail, Mathf.Max(rows * ch, 40));
-            if (_stocks.Count == 0) GUI.Label(area, "ストックがありません。オブジェクトを選んで「ストック」を押すか、ほかのツールでストックしてください。", EditorStyles.centeredGreyMiniLabel);
+            if (_stocks.Count == 0) GUI.Label(area, "Library is empty. Select an object and click Stock.", EditorStyles.centeredGreyMiniLabel);
             var selColor = EditorGUIUtility.isProSkin ? new Color(0.17f, 0.36f, 0.53f) : new Color(0.24f, 0.48f, 0.90f, 0.5f);
             for (int i = 0; i < shown.Count; i++)
             {
@@ -1848,13 +1865,13 @@ namespace StockPasteUsd
             // 下: ペースト
             EditorGUILayout.BeginHorizontal();
             bool mat = sel != null && MaterialStock.IsMaterialStock(sel);
-            var label = sel != null && sel.kind == "animation" ? "キャラに付ける" : mat ? "選択に割り当て" : "ペースト";
-            if (GUILayout.Button(new GUIContent(label, "選んでいるストックを貼ります（選んでいなければ最新のもの。ダブルクリックでも貼れます）"),
+            var label = sel != null && sel.kind == "animation" ? "Apply Motion" : mat ? "Assign" : "Paste";
+            if (GUILayout.Button(new GUIContent(label, "選んでいるストックをペーストします（選んでいなければ最新のもの。ダブルクリックでもペーストできます）"),
                                  GUILayout.Width(100), GUILayout.Height(22))) PasteOrAssign(sel);
             EditorGUILayout.EndHorizontal();
             // ステータスバー: 件数・保存先・大きさ
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-            var count = shown.Count == _stocks.Count ? _stocks.Count + " 件" : shown.Count + " / " + _stocks.Count + " 件";
+            var count = shown.Count == _stocks.Count ? _stocks.Count + " items" : shown.Count + " / " + _stocks.Count + " items";
             GUILayout.Label(new GUIContent(count + "   " + Core.RootNotice + _loadedRoot, "保存先: " + _loadedRoot), _metaStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(40));
             _size = GUILayout.HorizontalSlider(_size, 48, 160, GUILayout.Width(64));
             EditorGUILayout.EndHorizontal();

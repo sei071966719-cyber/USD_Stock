@@ -13,14 +13,20 @@
 #   - emission_luminance                    : cd/m²（nits）
 #   - subsurface_radius × subsurface_radius_scale = チャンネルごとの平均自由行程（MFP）
 # ---------------------------------------------------------------------------------------------
-LENGTH_UNIT = "cm"
-THIN_FILM_UNIT = "um"
-LUMINANCE_UNIT = "nit"
+import json as _json
+import os as _os
 
-UNITS = {"length": LENGTH_UNIT, "thin_film": THIN_FILM_UNIT, "luminance": LUMINANCE_UNIT}
+# 定義の元は schema_v2.json（Python と C# で同じ値を使う）
+with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "schema_v2.json"), encoding="utf-8") as _f:
+    DEF = _json.load(_f)
+
+UNITS = dict(DEF["units"])
+LENGTH_UNIT = UNITS["length"]
+THIN_FILM_UNIT = UNITS["thin_film"]
+LUMINANCE_UNIT = UNITS["luminance"]
 
 # 長さを持つパラメータ（ストック時に cm へ、ペースト時にシーン単位へ）
-LENGTH_PARAMS = ("subsurface_radius", "transmission_depth")
+LENGTH_PARAMS = tuple(DEF["length_params"])
 
 # ---------------------------------------------------------------------------------------------
 # 発光の基準露出
@@ -34,7 +40,7 @@ LENGTH_PARAMS = ("subsurface_radius", "transmission_depth")
 #   v3.x の host_maya / host_max もすでに 1000 で換算していた（OPBR_EMISSION_SCALE）ので互換。
 #   各レンダラー（Cycles / Unreal / Unity）がこの基準で本当に同じ明るさになるかは P3 で実測する。
 # ---------------------------------------------------------------------------------------------
-DISPLAY_NITS_PER_UNIT = 1000.0
+DISPLAY_NITS_PER_UNIT = float(DEF["display_nits_per_unit"])
 
 # ---------------------------------------------------------------------------------------------
 # 発光の実測（P3、2026-12-16）。正投影のカメラで発光平面を正面から撮り、画素値（リニア）を測った。

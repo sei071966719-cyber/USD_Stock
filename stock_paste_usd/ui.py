@@ -20,7 +20,7 @@ APP_BADGE = {"maya": ("Maya", "#3a9e96"), "max": ("3ds Max", "#4a7fb0"), "blende
              "houdini": ("Houdini", "#c0603a"), "nuke": ("Nuke", "#b39a2e"), "unreal": ("Unreal", "#8a8a8a"),
              "unity": ("Unity", "#6e6e6e"),
              "painter": ("Painter", "#a2506f")}
-KIND_LABEL = {"animation": "動き", "material": "マテリアル"}
+KIND_LABEL = {"animation": "Animation", "material": "Materials"}
 ROLE_META = 0x0101          # Qt.UserRole + 1: 2 行目（ツール・日時）
 ROLE_APP = 0x0102
 _WINDOW = None
@@ -147,16 +147,16 @@ class PartialPasteDialog(QtWidgets.QDialog):
     def __init__(self, stock, parent=None):
         super(PartialPasteDialog, self).__init__(parent)
         self.stock = stock
-        self.setWindowTitle("一部だけ貼る - %s" % stock.name)
+        self.setWindowTitle("Selective Paste - %s" % stock.name)
         self.resize(460, 560)
         lay = QtWidgets.QVBoxLayout(self)
-        lay.addWidget(QtWidgets.QLabel("貼り付けるものにチェックを入れてください（親を選ぶと中身もすべて入ります）"))
+        lay.addWidget(QtWidgets.QLabel("Select items to paste. Selecting a parent includes its children."))
         self.filter = QtWidgets.QLineEdit()
-        self.filter.setPlaceholderText("名前で絞り込み")
+        self.filter.setPlaceholderText("Filter by Name")
         self.filter.textChanged.connect(self._apply_filter)
         lay.addWidget(self.filter)
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setHeaderLabels(["名前", "メッシュ"])
+        self.tree.setHeaderLabels(["Name", "Meshes"])
         self.tree.setColumnWidth(0, 320)
         lay.addWidget(self.tree, 1)
         items = {}
@@ -168,7 +168,7 @@ class PartialPasteDialog(QtWidgets.QDialog):
             lay.addWidget(QtWidgets.QLabel("階層を読めません: %s" % e))
         for path, typ, depth, n, hidden in rows:
             parent_path = path.rsplit("/", 1)[0]
-            it = QtWidgets.QTreeWidgetItem([path.rsplit("/", 1)[1] + ("（非表示）" if hidden else ""), str(n)])
+            it = QtWidgets.QTreeWidgetItem([path.rsplit("/", 1)[1] + (" (Hidden)" if hidden else ""), str(n)])
             it.setData(0, QtCore.Qt.UserRole, path)
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
             it.setCheckState(0, QtCore.Qt.Unchecked)
@@ -177,16 +177,16 @@ class PartialPasteDialog(QtWidgets.QDialog):
         self.tree.expandToDepth(1)
         self.tree.itemChanged.connect(self._on_changed)
         row = QtWidgets.QHBoxLayout()
-        for label, fn in (("すべて選択", lambda: self._set_all(QtCore.Qt.Checked)),
-                          ("すべて解除", lambda: self._set_all(QtCore.Qt.Unchecked))):
+        for label, fn in (("Select All", lambda: self._set_all(QtCore.Qt.Checked)),
+                          ("Deselect All", lambda: self._set_all(QtCore.Qt.Unchecked))):
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(fn)
             row.addWidget(b)
         row.addStretch(1)
-        ok = QtWidgets.QPushButton("ペースト")
+        ok = QtWidgets.QPushButton("Paste")
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
-        cancel = QtWidgets.QPushButton("キャンセル")
+        cancel = QtWidgets.QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
         row.addWidget(ok)
         row.addWidget(cancel)
@@ -311,42 +311,42 @@ class StockPasteWindow(QtWidgets.QWidget):
         hide = self._hidden()
         m = QtWidgets.QMenu(self)
         m.setToolTipsVisible(True)
-        m.addSection("書き出し")
+        m.addSection("Export")
         if getattr(h, "RIG_BAKE", False) and "rig" not in hide:
-            self._menu_choice(m, "リグの焼き込み", "rig_bake",
-                              [("auto", "自動"), ("always", "常に"), ("never", "しない")],
-                              "自動 = ジョイントのチェーンが分かれたリグだけ焼き込む\n"
-                              "常に = スキンがあれば必ず焼き込む（コントローラーの形はボーンに付けて持っていく）\n"
-                              "しない = Maya USD のスケルトンのまま")
+            self._menu_choice(m, "Rig Baking", "rig_bake",
+                              [("auto", "Auto"), ("always", "Always"), ("never", "Never")],
+                              "Auto = ジョイントのチェーンが分かれたリグだけ焼き込む\n"
+                              "Always = スキンがあれば必ず焼き込む（コントローラーの形はボーンに付けて持っていく）\n"
+                              "Never = Maya USD のスケルトンのまま")
         targets_r = list(getattr(h, "RENDER_TARGETS", []) or [])
         if targets_r:
-            self._menu_choice(m, "組むマテリアル", "render_target", targets_r,
-                              "貼る先で組むマテリアル（選んだレンダラーが無いときは、いつもの組み方）")
-        self._menu_choice(m, "形式", "format", [(".usdc", ".usdc（バイナリ・速い）"), (".usda", ".usda（テキスト）")])
-        self._menu_check(m, "サムネイルを作る", "thumbnail")
-        m.addSection("貼り付け")
-        self._menu_check(m, "非表示のものも読む", "include_hidden",
+            self._menu_choice(m, "Target Material", "render_target", targets_r,
+                              "ペースト先で作るマテリアル（選んだレンダラーが無いときは、いつもの組み方）")
+        self._menu_choice(m, "USD Format", "format", [(".usdc", "USDC (Binary)"), (".usda", "USDA (Text)")])
+        self._menu_check(m, "Generate Thumbnail", "thumbnail")
+        m.addSection("Paste")
+        self._menu_check(m, "Include Hidden", "include_hidden",
                          "オフ: 非表示のオブジェクトは読み込まない（大きな背景で速い）")
-        self._menu_check(m, "同じ形はインスタンス", "paste_instances",
-                         "ストックでまとめた同じ形のメッシュを、形を共有して貼る（シーンが軽くなる）")
+        self._menu_check(m, "Use Instances", "paste_instances",
+                         "ストックでまとめた同じ形のメッシュを、形を共有してペーストする（シーンが軽くなる）")
         if getattr(h, "POINT_CACHE", False) is True:
-            self._menu_check(m, "頂点アニメは USD から読む", "point_cache",
-                             "オフ: Maya USD の標準の読み込み（重い。ストックを消しても動きが残る）")
-        self._menu_check(m, "同じツールなら元のマテリアル", "native_materials",
+            self._menu_check(m, "USD Point Cache", "point_cache",
+                             "オフ: Maya USD の標準の読み込み（重い。ストックを消してもアニメーションが残る）")
+        self._menu_check(m, "Restore Materials", "native_materials",
                          "同じツールで作ったストックは、元のマテリアル（ノード構成・全設定）をそのまま再現する")
-        self._menu_check(m, "名前空間に入れる", "namespace",
+        self._menu_check(m, "Use Namespace", "namespace",
                          "Maya: ストック名の名前空間へ / その他: 名前の先頭にストック名を付ける")
         targets = list(getattr(h, "MATERIAL_TARGETS", []) or [])
         if targets:
-            self._menu_choice(m, "マテリアル", "material_target", [(t, t) for t in targets],
+            self._menu_choice(m, "Materials", "material_target", [(t, t) for t in targets],
                               "ペースト時に作るマテリアルの種類（auto = 元に近いものを自動で選ぶ）")
         modes = list(getattr(h, "UDIM_MODES", []) or [])
         if modes:
             self._menu_choice(m, "UDIM", "max_udim", [(k, lab.replace("UDIM: ", "")) for k, lab in modes],
-                              "1枚 = レンダラーの UDIM 対応マップ 1 つ / タイル別 = タイルごとの Bitmap（ビューポートにも出る）")
-        m.addSection("共有")
-        m.addAction("保存先を変更...", self.on_change_root)
-        m.addAction("保存先のフォルダを開く", lambda: QtGui.QDesktopServices.openUrl(
+                              "Single Map = レンダラーの UDIM 対応マップ 1 つ / Per Tile = タイルごとの Bitmap（ビューポートにも出る）")
+        m.addSection("Sharing")
+        m.addAction("Change Location…", self.on_change_root)
+        m.addAction("Open Location", lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(core.stocks_dir())))
         return m
 
@@ -361,20 +361,20 @@ class StockPasteWindow(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
         self.name_edit = QtWidgets.QLineEdit()
-        self.name_edit.setPlaceholderText("ストックの名前（空欄で自動）")
+        self.name_edit.setPlaceholderText("Name (optional)")
         self.name_edit.setClearButtonEnabled(True)
         self.name_edit.returnPressed.connect(self.on_stock)
         row.addWidget(self.name_edit, 1)
         sb = QtWidgets.QToolButton()
         sb.setObjectName("spuPrimary")
-        sb.setText(getattr(core.host, "STOCK_LABEL", "ストック"))
+        sb.setText(getattr(core.host, "STOCK_LABEL", "Stock"))
         sb.setToolTip("選んだものをストックします（Ctrl+Enter）")
         sb.clicked.connect(self.on_stock)
         if "animation_only" not in hide:
             mm = QtWidgets.QMenu(sb)
-            a = mm.addAction("動きだけストック")
-            a.setToolTip("選んだキャラの動き（ボーン・ブレンドシェイプ・全体の移動）だけ。\n"
-                         "ペーストすると、選んでいるキャラに名前で対応付けて動きを付けます")
+            a = mm.addAction("Stock Motion")
+            a.setToolTip("選んだキャラのアニメーション（ボーン・ブレンドシェイプ・全体の移動）だけ。\n"
+                         "ペーストすると、選んでいるキャラに名前で対応付けてアニメーションを付けます")
             a.triggered.connect(self.on_stock_animation)
             mm.setToolTipsVisible(True)
             sb.setMenu(mm)
@@ -385,12 +385,12 @@ class StockPasteWindow(QtWidgets.QWidget):
         # 2 段目: 含めるもの（トグル）・設定メニュー
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(2)
-        lab = QtWidgets.QLabel("含める")
+        lab = QtWidgets.QLabel("Include")
         lab.setStyleSheet("color:#8a8a8a;")
         row.addWidget(lab)
-        row.addWidget(self._toggle("マテリアル", "materials", "マテリアルとテクスチャを共通形式で含める"))
-        row.addWidget(self._toggle("動き", "animation", "再生範囲のアニメーションも書き出す（オフなら今のフレームだけ・速い）"))
-        row.addWidget(self._toggle("リグ", "rig", "ジョイント・ウェイト・ブレンドシェイプ（とコントローラーの形）も書き出す"))
+        row.addWidget(self._toggle("Materials", "materials", "マテリアルとテクスチャを共通形式で含める"))
+        row.addWidget(self._toggle("Animation", "animation", "再生範囲のアニメーションも書き出す（オフなら今のフレームだけ・速い）"))
+        row.addWidget(self._toggle("Rig", "rig", "ジョイント・ウェイト・ブレンドシェイプ（とコントローラーの形）も書き出す"))
         for text, fn in getattr(core.host, "UI_EXTRA_BUTTONS", ()) or ():
             x = QtWidgets.QToolButton()
             x.setText(text)
@@ -399,7 +399,7 @@ class StockPasteWindow(QtWidgets.QWidget):
             row.addWidget(x)
         row.addStretch(1)
         st = QtWidgets.QToolButton()
-        st.setText("設定")
+        st.setText("Settings")
         st.setAutoRaise(True)
         st.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         st.setMenu(self._settings_menu())
@@ -410,7 +410,7 @@ class StockPasteWindow(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
         self.search = QtWidgets.QLineEdit()
-        self.search.setPlaceholderText("検索")
+        self.search.setPlaceholderText("Search")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._apply_search)
         row.addWidget(self.search, 1)
@@ -447,13 +447,13 @@ class StockPasteWindow(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
         if hasattr(core.host, "undo_last_paste"):
-            u = QtWidgets.QPushButton("取り消し")
-            u.setToolTip("最後のペーストを削除します")
+            u = QtWidgets.QPushButton("Undo")
+            u.setToolTip("直前のペーストを取り消します")
             u.clicked.connect(core.host.undo_last_paste)
             row.addWidget(u)
-        b = QtWidgets.QPushButton("ペースト")
+        b = QtWidgets.QPushButton("Paste")
         b.setObjectName("spuPrimary")
-        b.setToolTip("選んだストックを貼り付けます（選んでいなければ最新のもの。ダブルクリックでも貼れます）")
+        b.setToolTip("選んだストックをペーストします（選んでいなければ最新のもの。ダブルクリックでもペーストできます）")
         b.clicked.connect(self.on_paste)
         row.addWidget(b)
         lay.addLayout(row)
@@ -492,9 +492,9 @@ class StockPasteWindow(QtWidgets.QWidget):
         n = self.list.count()
         shown = sum(1 for i in range(n) if not self.list.item(i).isHidden())
         sel = len(self.list.selectedItems())
-        parts = ["%d 件" % n if shown == n else "%d / %d 件" % (shown, n)]
+        parts = ["%d items" % n if shown == n else "%d / %d items" % (shown, n)]
         if sel:
-            parts.append("%d 件を選択" % sel)
+            parts.append("%d selected" % sel)
         root = core.stock_location()
         self.status.setText("   ".join(parts) + "   " + root)
         self.status.setToolTip("保存先: %s" % root)
@@ -584,7 +584,7 @@ class StockPasteWindow(QtWidgets.QWidget):
         if len(st) != 1:
             core.notify("名前を変えるストックを 1 つ選んでください", error=True)
             return
-        name, ok = QtWidgets.QInputDialog.getText(self, "名前変更", "新しい名前", text=st[0].name)
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "New Name", text=st[0].name)
         if ok and name.strip():
             core.rename_stock(st[0], name.strip())
             self.refresh(True)
@@ -607,7 +607,7 @@ class StockPasteWindow(QtWidgets.QWidget):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
 
     def on_change_root(self):
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "ストックの保存先（全アプリ共通）", core.stock_root())
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Library Location (All Apps)", core.stock_root())
         if d and core.usable_root(d) is None:
             QtWidgets.QMessageBox.warning(
                 self, "Stock Paste USD",
@@ -627,18 +627,18 @@ class StockPasteWindow(QtWidgets.QWidget):
         m = QtWidgets.QMenu(self)
         sel = self._selected()
         if sel and sel[0].meta.get("kind") == "material":
-            m.addAction("選択に割り当て", self.on_paste)
-            m.addAction("作るだけ", lambda: [core.build_material_stock(s_) for s_ in sel[:1]])
+            m.addAction("Assign", self.on_paste)
+            m.addAction("Create Only", lambda: [core.build_material_stock(s_) for s_ in sel[:1]])
         else:
-            m.addAction("ペースト", self.on_paste)
-            m.addAction("一部ペースト...", self.on_partial_paste)
+            m.addAction("Paste", self.on_paste)
+            m.addAction("Selective Paste…", self.on_partial_paste)
         m.addSeparator()
-        m.addAction("名前変更...", self.on_rename)
-        m.addAction("フォルダを開く", self.on_open_folder)
-        m.addAction("パスをコピー", lambda: [QtWidgets.QApplication.clipboard().setText(s.usd_file)
+        m.addAction("Rename…", self.on_rename)
+        m.addAction("Open Folder", self.on_open_folder)
+        m.addAction("Copy Path", lambda: [QtWidgets.QApplication.clipboard().setText(s.usd_file)
                                            for s in self._selected()[:1]])
         m.addSeparator()
-        m.addAction("削除", self.on_delete)
+        m.addAction("Delete", self.on_delete)
         (m.exec if hasattr(m, "exec") else m.exec_)(self.list.mapToGlobal(pos))
 
 

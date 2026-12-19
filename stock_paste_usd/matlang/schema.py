@@ -23,76 +23,58 @@ import copy
 
 from . import units
 
-SCHEMA_VERSION = 2
+# 定義の元は schema_v2.json（C# の unity/StockPasteUsdMatLang.cs も同じ値。tests/test_matlang_json.py で照合）
+DEF = units.DEF
+SCHEMA_VERSION = int(DEF["schema"])
+
+
+def _t(v):
+    return tuple(v) if isinstance(v, list) else v
+
 
 # (名前, 種類, 既定値)   種類: f = 数値 / c = 色(3) / b = 真偽
-# 出典: OpenPBR Surface 1.1.2 のパラメータ表（https://academysoftwarefoundation.github.io/OpenPBR/ 2026-12-16 確認）
-PARAMS = [
-    # base
-    ("base_weight", "f", 1.0), ("base_color", "c", (0.8, 0.8, 0.8)), ("base_metalness", "f", 0.0),
-    ("base_diffuse_roughness", "f", 0.0),
-    # specular
-    ("specular_weight", "f", 1.0), ("specular_color", "c", (1.0, 1.0, 1.0)), ("specular_roughness", "f", 0.3),
-    ("specular_roughness_anisotropy", "f", 0.0), ("specular_ior", "f", 1.5),
-    # transmission
-    ("transmission_weight", "f", 0.0), ("transmission_color", "c", (1.0, 1.0, 1.0)), ("transmission_depth", "f", 0.0),
-    ("transmission_scatter", "c", (0.0, 0.0, 0.0)), ("transmission_scatter_anisotropy", "f", 0.0),
-    ("transmission_dispersion_scale", "f", 0.0), ("transmission_dispersion_abbe_number", "f", 20.0),
-    # subsurface
-    ("subsurface_weight", "f", 0.0), ("subsurface_color", "c", (0.8, 0.8, 0.8)), ("subsurface_radius", "f", 1.0),
-    ("subsurface_radius_scale", "c", (1.0, 0.5, 0.25)), ("subsurface_scatter_anisotropy", "f", 0.0),
-    # coat
-    ("coat_weight", "f", 0.0), ("coat_color", "c", (1.0, 1.0, 1.0)), ("coat_roughness", "f", 0.0),
-    ("coat_roughness_anisotropy", "f", 0.0), ("coat_ior", "f", 1.6), ("coat_darkening", "f", 1.0),
-    # fuzz
-    ("fuzz_weight", "f", 0.0), ("fuzz_color", "c", (1.0, 1.0, 1.0)), ("fuzz_roughness", "f", 0.5),
-    # thin film
-    ("thin_film_weight", "f", 0.0), ("thin_film_thickness", "f", 0.5), ("thin_film_ior", "f", 1.4),
-    # emission
-    ("emission_luminance", "f", 0.0), ("emission_color", "c", (1.0, 1.0, 1.0)),
-    # geometry
-    ("geometry_opacity", "f", 1.0), ("geometry_thin_walled", "b", False),
-]
+# 出典: OpenPBR Surface 1.1.2 のパラメータ表（schema_v2.json の "source"）
+PARAMS = [(p["name"], p["kind"], _t(p["default"])) for p in DEF["params"]]
 KIND = {n: k for n, k, _ in PARAMS}
 DEFAULT = {n: d for n, _, d in PARAMS}
 COLOR_PARAMS = [n for n, k, _ in PARAMS if k == "c"]
 NAMES = [n for n, _, _ in PARAMS]
 
 # 値ではなく「繋ぎ方」を持つ枠（パラメータ表の外）
-GEOMETRY_SLOTS = ("geometry_normal", "geometry_coat_normal", "geometry_tangent", "bump", "displacement")
+GEOMETRY_SLOTS = tuple(DEF["geometry_slots"])
 
 # ---------------------------------------------------------------------------------------------
 # v1 ↔ v2
 # ---------------------------------------------------------------------------------------------
-# v1 の名前 → v2 の名前（値の意味は同じ）
-V1_RENAME = {
-    "metalness": "base_metalness",
-    "diffuse_roughness": "base_diffuse_roughness",
-    "sheen_weight": "fuzz_weight", "sheen_color": "fuzz_color", "sheen_roughness": "fuzz_roughness",
-    "opacity": "geometry_opacity",
-    "normal": "geometry_normal",
-}
+# v1 の名前 → v2 の名前（値の意味は同じ）。emission_weight は単位が違う（nits）ので別に扱う
+V1_RENAME = dict([(p["v1"], p["name"]) for p in DEF["params"] if p.get("v1") and not p.get("v1_scale")]
+                 + [(v, k) for k, v in DEF["slot_v1"].items()])
 V2_RENAME = {v: k for k, v in V1_RENAME.items()}
 
 # v1 のパラメータ名（usdkit.PARAMS v3.x と同じ並び）
-V1_NAMES = ("base_weight", "base_color", "metalness", "diffuse_roughness", "specular_weight", "specular_color",
-            "specular_roughness", "specular_ior", "transmission_weight", "transmission_color", "coat_weight",
-            "coat_color", "coat_roughness", "sheen_weight", "sheen_color", "sheen_roughness", "emission_weight",
-            "emission_color", "opacity")
+V1_NAMES = tuple(DEF["v1_names"])
 
 # v1 では「書かれていなければこの値」だったが、v2 では既定値が変わったもの。
 # v1 → v2 で、そのローブが効いているときだけ明示的に書いて意味を保つ。
 #   sheen_roughness : v1 既定 0.3（usdkit.PARAMS v3.x） / OpenPBR fuzz_roughness 既定 0.5
 #   coat_ior        : v1 には無く、各ホストは Standard Surface の既定 1.5 で組んでいた / OpenPBR 既定 1.6
-_V1_IMPLIED = {"fuzz_roughness": ("fuzz_weight", 0.3), "coat_ior": ("coat_weight", 1.5)}
+_V1_IMPLIED = {p["name"]: (p["v1_implied"]["lobe"], p["v1_implied"]["value"]) for p in DEF["params"] if p.get("v1_implied")}
+
+ORIGIN = DEF["keep"]["origin_key"]
+NATIVES = DEF["keep"]["natives_key"]
 
 
 def version(cm):
     if not isinstance(cm, dict):
         return 0
     v = cm.get("schema")
+    # 整数で表せる有限の数だけを版とする（JSON の 2.0 も 2。C# の MatLang.Version と同じ。Codex 通し点検 1219 No.10）
+    if isinstance(v, bool):
+        return 1
     if isinstance(v, int):
         return v
+    if isinstance(v, float) and v == v and abs(v) != float("inf") and v.is_integer():
+        return int(v)
     return 1
 
 
@@ -163,6 +145,14 @@ def to_v1(cm):
             extra[k] = copy.deepcopy(v)
             continue
         out[V2_RENAME.get(k, k)] = copy.deepcopy(v)
+    # v2 で省略された値は v2 の既定値。v1 では同じ省略が別の値（_V1_IMPLIED）を意味するので、
+    # ローブが効いていれば v2 の既定値を明示して残す（upgrade(to_v1(cm)) で意味が変わらない。Codex 通し点検 1219 No.5）
+    for name, (lobe, v1_default) in _V1_IMPLIED.items():
+        if name not in cm and _weight_on(cm, lobe) and not _same(DEFAULT.get(name), v1_default):
+            if name in V2_RENAME or name in V1_NAMES:
+                out[V2_RENAME.get(name, name)] = {"value": DEFAULT.get(name)}
+            else:
+                extra[name] = {"value": DEFAULT.get(name)}
     if extra:
         out["_v2_only"] = extra
     return out
@@ -178,10 +168,128 @@ def extras(cm):
 
 
 def for_host(cm, host_module):
-    """ホストが読める版に合わせて渡す"""
+    """ホストが読める版に合わせて渡す。そのソフトの母語層が natives に残っていれば native に戻す（native_for）"""
+    cm = native_for(upgrade(cm), getattr(host_module, "NAME", None))
     if getattr(host_module, "MATLANG", 1) >= 2:
-        return upgrade(cm)
-    return to_v1(upgrade(cm))
+        return cm
+    return to_v1(cm)
+
+
+# ---------------------------------------------------------------------------------------------
+# 書き出し先で表現できない値を残す（schema_v2.json の "keep"）
+#   例: Maya の SSS・コートの付いた材質 → Unity（URP Lit は SSS もコートも無い）→ Maya
+#   Unity は貼ったときの共通マテリアル（origin）を材質に覚えておき、書き出すときに carry() で
+#     ・Unity が表現できるパラメータ（基本色・金属・粗さ・法線・発光・不透明度）は今の Unity の値
+#     ・表現できないもの（SSS・コート・透過など）は origin の値
+#     ・Maya の母語層（native）は natives["maya"] に
+#   を書く。Maya で貼ると native_for() が natives["maya"] を native に戻すので、元の Maya の材質に戻る。
+#   Unity で値を変えていたら（edited）母語層は捨て、共通言語（変えた値 + 残した値）で組み直す
+# ---------------------------------------------------------------------------------------------
+_KEEP_KEYS = tuple(NAMES) + tuple(GEOMETRY_SLOTS)
+# 書き出し先で 1 つの値・画像にまとめて表すもの（発光の色と強さ = Unity の HDR 色。基本色と不透明度 = 基本色画像の α）
+_CARRY_GROUPS = (("emission_color", "emission_luminance"), ("base_color", "geometry_opacity"))
+
+
+def _same(a, b, tol=1e-4):
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y, tol) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return bool(a) == bool(b)
+    try:
+        return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(a)), abs(float(b)))
+    except (TypeError, ValueError):
+        return a == b
+
+
+def _tex_key(P):
+    """画像の同一性: パス全体（フォルダも。同じ名前の別の画像を見分ける。自動点検 1209 No.3）と読み方（チャンネル・反転・色空間）"""
+    T = P.get("tex") if isinstance(P, dict) else None
+    if not isinstance(T, dict) or not T.get("file"):
+        return None
+    return (T["file"].replace("\\", "/").lower(), T.get("ch"), bool(T.get("invert")), T.get("cs"))
+
+
+# 値（value）のほかに比べる枠の設定（法線の強さ・緑の反転・バンプの深さ・ディスプレイスメントの倍率）
+_SLOT_FIELDS = ("strength", "flip_y", "depth", "scale")
+
+
+def edited(cm, origin, expressible):
+    """origin から、書き出し先が表現できるパラメータの値・画像・枠の設定が変わったか（変わったものの名前の一覧）"""
+    a, o = upgrade(cm), upgrade(origin)
+    out = []
+    for k in expressible:
+        P, Q = a.get(k), o.get(k)
+        if not isinstance(P, dict) and not isinstance(Q, dict):
+            continue
+        P, Q = P or {}, Q or {}
+        va = P.get("value", DEFAULT.get(k)) if k in KIND else P.get("value")
+        vo = Q.get("value", DEFAULT.get(k)) if k in KIND else Q.get("value")
+        if va is not None and vo is not None and not _same(va, vo):
+            out.append(k)
+        elif _tex_key(P) != _tex_key(Q):
+            out.append(k)
+        elif any(not _same(P.get(f), Q.get(f)) for f in _SLOT_FIELDS if P.get(f) is not None or Q.get(f) is not None):
+            out.append(k)
+    return out
+
+
+def carry(cm, origin, expressible, app=None, built=None):
+    """書き出したマテリアル cm に、書き出し先で表現できない値を origin から戻した v2 を返す（C# の MatLang.Carry と同じ）。
+    expressible = 書き出し先が値を持てるパラメータ名。app = 書き出し先のソフト名（cm の native の app と同じ）。
+    built = 貼った直後の材質を書き出したもの（無ければ origin と比べる）。
+    変わっていなければ origin の値をそのまま使い（書き出し先の近似を持ち帰らない）、元のソフトの母語層を natives に残す。
+    変わっていれば、表現できるものは今の値・できないものは origin の値で、母語層は捨てる（edited に変えた名前）"""
+    out = upgrade(cm)
+    if not isinstance(origin, dict):
+        return out
+    org = upgrade(origin)
+    exp = set(expressible)
+    changed = edited(out, built if isinstance(built, dict) else org, exp)
+    natives = {}
+    if not changed:
+        for k in _KEEP_KEYS:
+            out.pop(k, None)
+            if k in org:
+                out[k] = copy.deepcopy(org[k])
+        natives.update(copy.deepcopy(org.get(NATIVES) or {}))
+        nat = org.get("native")
+        if isinstance(nat, dict) and nat.get("app"):
+            natives[nat["app"]] = copy.deepcopy(nat)
+    else:
+        # 表現できないものは origin。表現できるものも、変えていないものは origin（書き出し先の近似 = SSS の色寄せなどを
+        # 持ち帰らない。Codex 通し点検 1219 No.2）。いっしょに表すもの（_CARRY_GROUPS）は、1 つ変えたら全部今の値
+        now = set(changed)
+        for g in _CARRY_GROUPS:
+            if now & set(g):
+                now |= set(g)
+        for k in _KEEP_KEYS:
+            if k in exp and k in now:
+                continue
+            out.pop(k, None)
+            if k in org:
+                out[k] = copy.deepcopy(org[k])
+        out["edited"] = changed
+    natives.pop(app or (out.get("native") or {}).get("app"), None)
+    if natives:
+        out[NATIVES] = natives
+    else:
+        out.pop(NATIVES, None)
+    return out
+
+
+def native_for(cm, app):
+    """cm の母語層が別のソフトのもので、natives にそのソフト（app）の母語層が残っていれば、それを native にした写し"""
+    if not isinstance(cm, dict) or not app:
+        return cm
+    nat = cm.get("native")
+    if isinstance(nat, dict) and nat.get("app") == app:
+        return cm
+    keep = (cm.get(NATIVES) or {}).get(app)
+    if not isinstance(keep, dict):
+        return cm
+    out = dict(cm)
+    out["native"] = copy.deepcopy(keep)
+    return out
 
 
 def from_host(cm, host_module):
@@ -275,9 +383,4 @@ def validate(cm):
 
 
 # 物理的な範囲（OpenPBR の表の range 列。None = 上限/下限なし）。表に無いものは [0, 1]
-_RANGE = {
-    "specular_weight": (0.0, None), "specular_ior": (0.0, None), "coat_ior": (0.0, None), "thin_film_ior": (0.0, None),
-    "subsurface_radius": (0.0, None), "transmission_depth": (0.0, None), "thin_film_thickness": (0.0, None),
-    "transmission_dispersion_abbe_number": (0.0, None), "emission_luminance": (0.0, None),
-    "subsurface_scatter_anisotropy": (-1.0, 1.0), "transmission_scatter_anisotropy": (-1.0, 1.0),
-}
+_RANGE = {p["name"]: tuple(p["range"]) for p in DEF["params"] if p.get("range")}

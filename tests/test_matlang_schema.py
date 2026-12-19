@@ -210,6 +210,49 @@ def test_graph_color_constants_are_converted():
     assert m["in1"]["value"] == [2, 2, 2] and m["in2"] == [0.5, 0.5, 0.5]     # ゲインは変換しない
 
 
+def test_v2_v1_v2_keeps_omitted_defaults():
+    """Codex 通し点検 1219 No.5: v2 で省略した coat_ior（1.6）・fuzz_roughness（0.5）が v1 を通ると 1.5・0.3 になっていた"""
+    from stock_paste_usd.matlang import schema as S
+    v2 = {"schema": 2, "coat_weight": {"value": 1.0}, "fuzz_weight": {"value": 1.0}}
+    b = S.upgrade(S.to_v1(v2))
+    assert b["coat_ior"]["value"] == 1.6 and b["fuzz_roughness"]["value"] == 0.5, b
+    old = S.upgrade({"coat_weight": {"value": 1.0}, "sheen_weight": {"value": 1.0}})    # 古い v1 は今まで通り 1.5・0.3
+    assert old["coat_ior"]["value"] == 1.5 and old["fuzz_roughness"]["value"] == 0.3, old
+    off = S.to_v1({"schema": 2, "coat_weight": {"value": 0.0}})                         # ローブが効いていなければ書かない
+    assert "_v2_only" not in off and "sheen_roughness" not in off, off
+
+
+def test_schema_version_float():
+    """Codex 通し点検 1219 No.10: JSON の 2.0 を Python は v1、C# は v2 と読んでいた"""
+    from stock_paste_usd.matlang import schema as S
+    assert S.version({"schema": 2.0}) == 2 and S.version({"schema": 2}) == 2
+    assert S.version({"schema": 2.5}) == 1 and S.version({"schema": True}) == 1 and S.version({}) == 1
+
+
+def test_carry_partial_edit_keeps_unedited_origin():
+    """Codex 通し点検 1219 No.2: 粗さだけ変えても、Unity が SSS で寄せた基本色（近似）を持ち帰っていた"""
+    from stock_paste_usd.matlang import schema as S
+    exp = ["base_color", "base_metalness", "specular_roughness", "geometry_normal", "emission_luminance", "emission_color",
+           "geometry_opacity"]
+    org = {"schema": 2, "base_color": {"value": [1, 0, 0]}, "subsurface_color": {"value": [0, 0, 1]},
+           "subsurface_weight": {"value": 0.5}, "specular_roughness": {"value": 0.4},
+           "emission_color": {"value": [1, 0.5, 0]}, "emission_luminance": {"value": 1000.0}}
+    built = {"schema": 2, "base_color": {"value": [0.5, 0, 0.5]}, "specular_roughness": {"value": 0.4},
+             "emission_color": {"value": [1, 0.5, 0]}, "emission_luminance": {"value": 1000.0}}
+    cur = dict(built, specular_roughness={"value": 0.8})
+    c = S.carry(cur, org, exp, "unity", built)
+    assert c["base_color"]["value"] == [1, 0, 0] and c["specular_roughness"]["value"] == 0.8, c
+    assert c["subsurface_weight"]["value"] == 0.5 and c["edited"] == ["specular_roughness"]
+    # 発光の強さだけ変えた: 色と強さはいっしょに表すので、両方とも今の値
+    cur2 = dict(built, emission_luminance={"value": 3000.0}, emission_color={"value": [1, 0.5, 0.001]})
+    c2 = S.carry(cur2, org, exp, "unity", built)
+    assert c2["emission_luminance"]["value"] == 3000.0 and c2["emission_color"]["value"] == [1, 0.5, 0.001], c2
+    assert c2["base_color"]["value"] == [1, 0, 0]
+    # 基本色を変えた: 今の値
+    cur3 = dict(built, base_color={"value": [0.1, 0.9, 0.2]})
+    assert S.carry(cur3, org, exp, "unity", built)["base_color"]["value"] == [0.1, 0.9, 0.2]
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

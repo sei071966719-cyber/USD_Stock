@@ -101,6 +101,85 @@ def test_copy_failure_keeps_source_path():
         assert not used
 
 
+def test_changed_during_copy():
+    """ハッシュを測ったあと・コピーの前に画像が描き直されても、そのハッシュのフォルダに別の中身を入れない（自動レビュー 2026-12-19 No.5）"""
+    with _Env() as e:
+        src = os.path.join(e.proj, "body.png")
+        with open(src, "wb") as fh:
+            fh.write(b"A" * 32)
+        saved = shutil.copy2
+
+        def racing(a, b, *k, **kw):
+            with open(a, "wb") as fh:
+                fh.write(b"B" * 32)
+            return saved(a, b, *k, **kw)
+        shutil.copy2 = racing
+        try:
+            r = usdkit.bundle_texture(src, e.cache, e.A, set())
+        finally:
+            shutil.copy2 = saved
+        assert os.path.normpath(r) == os.path.normpath(src), r
+        with open(src, "wb") as fh:
+            fh.write(b"A" * 32)
+        r2 = usdkit.bundle_texture(src, e.cache, e.B, set())
+        assert _r(e.B, r2) == b"A" * 32, "A のハッシュのフォルダに別の中身が入った"
+
+
+def test_prehash_same_as_serial():
+    """並列で先に測ったハッシュ = 1 枚ずつ測ったハッシュ（キャッシュのフォルダ名が変わらない）"""
+    with _Env() as e:
+        paths = []
+        for i in range(6):
+            p = os.path.join(e.proj, "t%d.png" % i)
+            with open(p, "wb") as fh:
+                fh.write(os.urandom(300000 + i))
+            paths.append(p)
+        serial = [usdkit.bundle_texture(p, e.cache, e.A, set()) for p in paths]
+        usdkit._SHA1_MEMO.clear()
+        assert usdkit.prehash_files(paths) == 6
+        assert len([k for k in usdkit._SHA1_MEMO if k[0] in [os.path.normcase(os.path.abspath(p)) for p in paths]]) == 6
+        par = [usdkit.bundle_texture(p, e.cache, e.B, set()) for p in paths]
+        usdkit._SHA1_MEMO.clear()
+        assert [os.path.basename(os.path.dirname(x)) for x in serial] == [os.path.basename(os.path.dirname(x)) for x in par]
+
+
+def test_memo_only_from_prehash():
+    """1 枚ずつ測ったハッシュは覚えない（次のストックで、その場で書き換えて時刻まで戻した画像を古いハッシュで扱わない）"""
+    with _Env() as e:
+        usdkit._SHA1_MEMO.clear()
+        src = os.path.join(e.proj, "body.tga")
+        with open(src, "wb") as fh:
+            fh.write(b"C" * 64)
+        ra = usdkit.bundle_texture(src, e.cache, e.A, set())
+        assert not usdkit._SHA1_MEMO
+        st = os.stat(src)
+        _w(src, b"D" * 64, inplace=True)
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        rb = usdkit.bundle_texture(src, e.cache, e.B, set())
+        assert ra != rb and _r(e.B, rb) == b"D" * 64 and _r(e.A, ra) == b"C" * 64
+
+
+def test_prehash_follows_replace():
+    """先に測ったあとで、大きさ・更新時刻が同じ別のファイルに置き換えられたら、覚えたハッシュを使わない（ファイル番号で見分ける）"""
+    with _Env() as e:
+        src = os.path.join(e.proj, "body.tga")
+        other = os.path.join(e.proj, "x.tga")
+        with open(src, "wb") as fh:
+            fh.write(b"C" * 64)
+        with open(other, "wb") as fh:
+            fh.write(b"D" * 64)
+        usdkit._SHA1_MEMO.clear()
+        usdkit.prehash_files([src, other])
+        st = os.stat(src)
+        os.replace(other, src)
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        try:
+            rb = usdkit.bundle_texture(src, e.cache, e.B, set())
+        finally:
+            usdkit._SHA1_MEMO.clear()
+        assert _r(e.B, rb) == b"D" * 64
+
+
 if __name__ == "__main__":
     n = 0
     for k, v in sorted(globals().items()):

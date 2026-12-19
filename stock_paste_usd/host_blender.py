@@ -3622,44 +3622,44 @@ def _stock_items(self, context):
                 icon = (pc[key] if key in pc else pc.load(key, s.thumb, "IMAGE")).icon_id
             except Exception:
                 pass
-        items.append((s.id, "%s%s  [%s]" % (s.name, {"animation": "（動き）", "material": "（マテリアル）"}.get(s.meta.get("kind"), ""),
+        items.append((s.id, "%s%s  [%s]" % (s.name, {"animation": " (Animation)", "material": " (Materials)"}.get(s.meta.get("kind"), ""),
                                            (s.meta.get("source") or {}).get("label", "?")), s.tooltip(), icon, i))
-    _stock_items._keep = items or [("NONE", "（ストックがありません）", "", "FILE_3D", 0)]
+    _stock_items._keep = items or [("NONE", "Library is empty", "", "FILE_3D", 0)]
     return _stock_items._keep
 
 
 
 class SPU_Props(bpy.types.PropertyGroup):
-    name: bpy.props.StringProperty(name="ストック名", description="空欄なら自動")
-    stock: bpy.props.EnumProperty(name="ストック", items=_stock_items)
-    materials: bpy.props.BoolProperty(name="マテリアル", default=True)
-    animation: bpy.props.BoolProperty(name="モーション", default=False)
-    rig: bpy.props.BoolProperty(name="リグ", default=True, description="アーマチュア・ウェイト・シェイプキーも書き出す")
-    namespace: bpy.props.BoolProperty(name="名前空間", default=False)
-    include_hidden: bpy.props.BoolProperty(name="非表示", default=False,
+    name: bpy.props.StringProperty(name="Name", description="空欄なら自動")
+    stock: bpy.props.EnumProperty(name="Library", items=_stock_items)
+    materials: bpy.props.BoolProperty(name="Materials", default=True)
+    animation: bpy.props.BoolProperty(name="Animation", default=False)
+    rig: bpy.props.BoolProperty(name="Rig", default=True, description="アーマチュア・ウェイト・シェイプキーも書き出す")
+    namespace: bpy.props.BoolProperty(name="Use Namespace", default=False)
+    include_hidden: bpy.props.BoolProperty(name="Include Hidden", default=False,
                                            description="オフなら非表示のオブジェクトは読み込まない（大きな背景で速い）")
-    paste_instances: bpy.props.BoolProperty(name="インスタンス", default=True,
-                                            description="ストックでまとめた同じ形のメッシュを、メッシュデータを共有して貼る（オフ: それぞれ別のメッシュ）")
-    native_materials: bpy.props.BoolProperty(name="元マテリアル", default=True,
-                                             description="Blender で作ったストックを貼るときは、元のノードツリーと全設定をそのまま再現する")
+    paste_instances: bpy.props.BoolProperty(name="Use Instances", default=True,
+                                            description="ストックでまとめた同じ形のメッシュを、メッシュデータを共有してペーストする（オフ: それぞれ別のメッシュ）")
+    native_materials: bpy.props.BoolProperty(name="Restore Materials", default=True,
+                                             description="Blender で作ったストックをペーストするときは、元のノードツリーと全設定をそのまま再現する")
     # 設定（config）を直接読み書きする: Blender を開き直しても選んだ方式が残る
     paste_fps: bpy.props.EnumProperty(
-        name="動きの fps",
-        description="ストックの動きの fps がシーンと違うときの貼り方",
-        items=[("time", "時間を合わせる", "秒を保つ（12 fps の 12 フレーム → 24 fps のシーンでは 24 フレーム）", 0),
-               ("scene", "シーンの fps をストックに", "シーンの fps をストックと同じにする（12 fps の 12 フレームのまま）", 1),
-               ("frames", "フレームをそのまま", "fps は変えずに同じフレーム数で貼る（再生の速さは変わる）", 2)],
+        name="Frame Rate",
+        description="ストックとシーンでフレームレートが異なる場合のペースト方法",
+        items=[("time", "Preserve Duration", "秒を保つ（12 fps の 12 フレーム → 24 fps のシーンでは 24 フレーム）", 0),
+               ("scene", "Match Source FPS", "シーンの fps をストックと同じにする（12 fps の 12 フレームのまま）", 1),
+               ("frames", "Preserve Frames", "fps は変えずに同じフレーム数でペーストする（再生の速さは変わる）", 2)],
         get=lambda self: core.PASTE_FPS_MODES.index(core._paste_fps_mode()),
         set=lambda self, v: core.set_opt("paste_fps", core.PASTE_FPS_MODES[v]))
-    show_count: bpy.props.IntProperty(name="表示数", default=8, min=2, max=200)
+    show_count: bpy.props.IntProperty(name="Display Count", default=8, min=2, max=200)
     partial_stock: bpy.props.StringProperty()
 
 
 class SPU_OT_rename(bpy.types.Operator):
     """選んでいるストックの名前を変える"""
     bl_idname = "stock_usd.rename"
-    bl_label = "名前変更"
-    new_name: bpy.props.StringProperty(name="新しい名前")
+    bl_label = "Rename"
+    new_name: bpy.props.StringProperty(name="New Name")
 
     def invoke(self, context, event):
         s = core.get_stock(context.window_manager.stock_usd.stock)
@@ -3680,7 +3680,7 @@ class SPU_OT_rename(bpy.types.Operator):
 class SPU_OT_open_folder(bpy.types.Operator):
     """選んでいるストックのフォルダ（選んでいなければストックの保存先）を開く"""
     bl_idname = "stock_usd.open_folder"
-    bl_label = "フォルダ"
+    bl_label = "Open Folder"
 
     def execute(self, context):
         s = core.get_stock(context.window_manager.stock_usd.stock)
@@ -3691,7 +3691,7 @@ class SPU_OT_open_folder(bpy.types.Operator):
 class SPU_OT_change_root(bpy.types.Operator):
     """ストックの保存先（全ツール共通）を変える"""
     bl_idname = "stock_usd.change_root"
-    bl_label = "保存先..."
+    bl_label = "Change Location…"
     directory: bpy.props.StringProperty(subtype="DIR_PATH")
 
     def invoke(self, context, event):
@@ -3714,7 +3714,7 @@ class SPU_OT_change_root(bpy.types.Operator):
 
 class SPU_OT_stock(bpy.types.Operator):
     bl_idname = "stock_usd.stock"
-    bl_label = "選択をストック"
+    bl_label = "Stock Selection"
 
     def execute(self, context):
         p = context.window_manager.stock_usd
@@ -3725,9 +3725,9 @@ class SPU_OT_stock(bpy.types.Operator):
 
 
 class SPU_OT_stock_animation(bpy.types.Operator):
-    """選んだキャラの動き（ボーン・シェイプキー・全体の移動）だけをストック。ペーストすると選んでいるキャラに付きます"""
+    """選んだキャラのアニメーション（ボーン・シェイプキー・全体の移動）だけをストック。ペーストすると選んでいるキャラに付きます"""
     bl_idname = "stock_usd.stock_animation"
-    bl_label = "モーションをストック"
+    bl_label = "Stock Motion"
 
     def execute(self, context):
         p = context.window_manager.stock_usd
@@ -3738,7 +3738,7 @@ class SPU_OT_stock_animation(bpy.types.Operator):
 
 class SPU_OT_paste(bpy.types.Operator):
     bl_idname = "stock_usd.paste"
-    bl_label = "ペースト"
+    bl_label = "Paste"
     bl_options = {"REGISTER", "UNDO"}
     latest: bpy.props.BoolProperty(default=False)
 
@@ -3778,9 +3778,9 @@ class SPU_UL_prims(bpy.types.UIList):
 
 
 class SPU_OT_partial_paste(bpy.types.Operator):
-    """ストックの中から選んだものだけを貼る"""
+    """ストックの中から選んだものだけをペーストする"""
     bl_idname = "stock_usd.partial_paste"
-    bl_label = "一部だけ貼る"
+    bl_label = "Selective Paste"
     bl_options = {"REGISTER", "UNDO"}
     index: bpy.props.IntProperty()
 
@@ -3795,12 +3795,12 @@ class SPU_OT_partial_paste(bpy.types.Operator):
         for path, typ, depth, n, hidden in usdkit.list_prims(s.usd_file):
             it = p.prims.add()
             it.path, it.depth, it.meshes = path, depth, n
-            it.label = path.rsplit("/", 1)[1] + ("（非表示）" if hidden else "")
+            it.label = path.rsplit("/", 1)[1] + (" (Hidden)" if hidden else "")
         return context.window_manager.invoke_props_dialog(self, width=520)
 
     def draw(self, context):
         p = context.window_manager.stock_usd
-        self.layout.label(text="貼り付けるものにチェック（親を選ぶと中身もすべて入ります）")
+        self.layout.label(text="Select items to paste. Selecting a parent includes its children.")
         self.layout.template_list("SPU_UL_prims", "", p, "prims", self, "index", rows=16)
 
     def execute(self, context):
@@ -3820,7 +3820,7 @@ class SPU_OT_partial_paste(bpy.types.Operator):
 
 class SPU_OT_select(bpy.types.Operator):
     bl_idname = "stock_usd.select"
-    bl_label = "このストックを選ぶ"
+    bl_label = "Select Item"
     bl_description = "クリックで選択（もう一度ペーストボタンで貼り付け）"
     stock_id: bpy.props.StringProperty()
 
@@ -3834,7 +3834,7 @@ class SPU_OT_select(bpy.types.Operator):
 
 class SPU_OT_delete(bpy.types.Operator):
     bl_idname = "stock_usd.delete"
-    bl_label = "選択中のストックを削除"
+    bl_label = "Delete"
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
@@ -3861,7 +3861,7 @@ class SPU_PT_panel(bpy.types.Panel):
         lay = self.layout
         # ストック: 名前・含めるもの・ボタン
         row = lay.row(align=True)
-        row.prop(p, "name", text="", icon="FILE_NEW", placeholder="ストックの名前（空欄で自動）")
+        row.prop(p, "name", text="", icon="FILE_NEW", placeholder="Name (optional)")
         row = lay.row(align=True)
         row.prop(p, "materials", text="", icon="MATERIAL", toggle=True)
         row.prop(p, "animation", text="", icon="ANIM", toggle=True)
@@ -3869,13 +3869,13 @@ class SPU_PT_panel(bpy.types.Panel):
         row.separator()
         sub = row.row(align=True)
         sub.scale_x = 2.0
-        sub.operator("stock_usd.stock", text="ストック", icon="COPYDOWN")
+        sub.operator("stock_usd.stock", text="Stock", icon="COPYDOWN")
         row.operator("stock_usd.stock_animation", text="", icon="ACTION")
         lay.separator()
         # 一覧: 大きなサムネイル（クリックで全ストックのサムネイルの一覧）
         items = [it for it in _stock_items(p, context) if it[0] != "NONE"]
         if not items:
-            lay.label(text="ストックがありません", icon="INFO")
+            lay.label(text="Library is empty", icon="INFO")
         else:
             lay.template_icon_view(p, "stock", show_labels=True, scale=7.0, scale_popup=5.0)
             s = core.get_stock(p.stock)
@@ -3888,7 +3888,7 @@ class SPU_PT_panel(bpy.types.Panel):
                                          datetime.datetime.fromtimestamp(s.created).strftime("%m/%d %H:%M")))
         row = lay.row(align=True)
         row.scale_y = 1.4
-        row.operator("stock_usd.paste", text="ペースト", icon="PASTEDOWN").latest = False
+        row.operator("stock_usd.paste", text="Paste", icon="PASTEDOWN").latest = False
         row.operator("stock_usd.partial_paste", text="", icon="RESTRICT_SELECT_OFF")
         row.operator("stock_usd.paste", text="", icon="TIME").latest = True
         if _MSG["text"]:
@@ -3896,7 +3896,7 @@ class SPU_PT_panel(bpy.types.Panel):
 
 
 class SPU_PT_manage(bpy.types.Panel):
-    bl_label = "管理と設定"
+    bl_label = "Management"
     bl_idname = "SPU_PT_manage"
     bl_parent_id = "SPU_PT_panel"
     bl_space_type = "VIEW_3D"
@@ -3908,20 +3908,20 @@ class SPU_PT_manage(bpy.types.Panel):
         p = context.window_manager.stock_usd
         lay = self.layout
         row = lay.row(align=True)
-        row.operator("stock_usd.rename", text="名前変更", icon="GREASEPENCIL")
+        row.operator("stock_usd.rename", text="Rename", icon="GREASEPENCIL")
         row.operator("stock_usd.open_folder", text="", icon="FILE_FOLDER")
         row.operator("stock_usd.delete", text="", icon="TRASH")
         lay.use_property_split = True
         lay.use_property_decorate = False
-        col = lay.column(heading="貼り付け")
-        col.prop(p, "include_hidden", text="非表示のものも読む")
-        col.prop(p, "paste_instances", text="同じ形はインスタンス")
-        col.prop(p, "native_materials", text="元のマテリアル")
-        col.prop(p, "namespace", text="名前の先頭にストック名")
-        col.prop(p, "paste_fps", text="動きの fps")
+        col = lay.column(heading="Paste")
+        col.prop(p, "include_hidden", text="Include Hidden")
+        col.prop(p, "paste_instances", text="Use Instances")
+        col.prop(p, "native_materials", text="Restore Materials")
+        col.prop(p, "namespace", text="Use Namespace")
+        col.prop(p, "paste_fps", text="Frame Rate")
         lay.use_property_split = False
         row = lay.row(align=True)
-        row.operator("stock_usd.change_root", text="保存先を変更...", icon="FILEBROWSER")
+        row.operator("stock_usd.change_root", text="Change Location…", icon="FILEBROWSER")
         r = lay.row()
         r.enabled = False
         r.label(text=core.stock_location())

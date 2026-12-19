@@ -345,12 +345,72 @@ def first_tile(path):
     return f[0] if f else path.replace("<UDIM>", "1001").replace("<udim>", "1001")
 
 
-def _file_sha1(path):
+# 先に並列で測ったハッシュ（prehash_files）: (パス, 大きさ, 更新時刻 ns, ファイル番号) → (測った時刻, sha1)。
+# 1 回のストックの中だけで使う: 入れるのは prehash_files だけで、finalize_stock が始めと終わりに消す
+# （途中で失敗して消せなかったときのために、_SHA1_TTL 秒より古いものは使わない）。
+# その場で書き換えて更新時刻まで戻した画像を、次のストックで古いハッシュのまま扱わないため（2026-12-19）
+_SHA1_MEMO = {}
+_SHA1_TTL = 120.0
+
+
+def _sha1_stat_key(path):
+    # ファイル番号（st_ino）も入れる: 大きさ・更新時刻が同じ別のファイルに置き換えられた（コピーで時刻も写された）ときも測り直す
+    st = os.stat(path)
+    return (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def _sha1_of(path):
     h = hashlib.sha1()
     with open(path, "rb") as fh:
         for b in iter(lambda: fh.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def _file_sha1(path, memo=True):
+    """ファイルの中身の sha1。先に測ってあれば（prehash_files）それを使う。memo=False は必ず測る（コピーしたものを確かめるとき）"""
+    if memo and _SHA1_MEMO:
+        try:
+            hit = _SHA1_MEMO.get(_sha1_stat_key(path))
+            if hit and time.time() - hit[0] < _SHA1_TTL:
+                return hit[1]
+        except OSError:
+            pass
+    return _sha1_of(path)
+
+
+def _prehash_one(f):
+    try:
+        key = _sha1_stat_key(f)
+        t0 = time.time()
+        d = _sha1_of(f)
+        if _sha1_stat_key(f) == key:          # 測っている間に変わったものは覚えない
+            _SHA1_MEMO[key] = (t0, d)
+    except OSError:
+        pass
+
+
+def prehash_files(paths, workers=None):
+    """画像の sha1 を並列に先に測っておく（hashlib は大きなデータで GIL を離すので、スレッドで速くなる）。
+    結果は _file_sha1 の覚え書きに入るだけで、失敗しても何も変えない（あとで 1 枚ずつ測る）"""
+    files = []
+    for p in paths:
+        try:
+            for f in udim_files(os.path.normpath(p)):
+                if f not in files:
+                    files.append(f)
+        except Exception:
+            pass
+    if len(files) < 2:
+        return 0
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        n = workers or max(1, min(8, (os.cpu_count() or 2)))
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            list(ex.map(_prehash_one, files))
+    except Exception:
+        return 0
+    return len(files)
 
 
 def bundle_texture(src, cache_root, stock_dir, used_dirs):
@@ -375,14 +435,19 @@ def bundle_texture(src, cache_root, stock_dir, used_dirs):
             os.utime(dst_dir, None)     # 使用中の印（core._gc_texcache は最近更新されたキャッシュを消さない）
         except OSError:
             pass
-        for f, (name, _) in zip(files, sums):
+        for f, (name, sha) in zip(files, sums):
             dst = os.path.join(dst_dir, name)
             if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(f):
-                continue                # 同じフォルダ・同じ名前 = 同じ中身（下の一時名 → 置き換えで、途中のファイルは残らない）
+                continue                # 同じフォルダ・同じ名前 = 同じ中身（下の確かめてから置き換えで、違う中身は入らない）
             tmp = "%s.%d.tmp" % (dst, os.getpid())
             if os.path.exists(tmp):
                 os.remove(tmp)
             shutil.copy2(f, tmp)
+            # ハッシュを測ったあと・コピーの前に画像が描き直されると、フォルダ名（ハッシュ）と中身が食い違う
+            # （2026-12-19 自動レビュー No.5 で再現）→ コピーした中身を測り直し、違えばキャッシュに入れない
+            if _file_sha1(tmp, memo=False) != sha:
+                os.remove(tmp)
+                raise OSError("コピー中に画像が書き換わりました: %s" % f)
             os.replace(tmp, dst)
             if not os.path.isfile(dst):
                 raise OSError("コピーしたファイルがありません: %s" % dst)
@@ -1035,6 +1100,18 @@ def finalize_stock(usd_path, mats, src_space, cache_root, stock_dir, bundle=True
     except Exception:
         info["pruned"] = 0
     prims = [p for p in stage.TraverseAll() if p.IsA(UsdShade.Material)]
+    _SHA1_MEMO.clear()
+    if bundle:
+        # 画像の中身のハッシュ（キャッシュのフォルダ名）を先に並列で測る（実リグ 22 枚 549 MB: 1 枚ずつ 1.3 s。2026-12-19 実測）
+        try:
+            pre = []
+            for cm0 in mats.values():
+                for T, _ in iter_textures(matlang.upgrade(cm0)):
+                    if T.get("file"):
+                        pre.append(T["file"])
+            prehash_files(pre)
+        except Exception:
+            pass
     for prim in prims:
         cm = by_full.get(fkey(prim.GetName())) or by_key.get(nkey(prim.GetName()))
         if not cm and not re.search(r"[^\x00-\x7f]", u_decode(prim.GetName())):
@@ -1073,6 +1150,7 @@ def finalize_stock(usd_path, mats, src_space, cache_root, stock_dir, bundle=True
         info["cms"][u_decode(prim.GetName())] = cm
         info["materials"] += 1
         info["colors"][u_decode(prim.GetName())] = _display_color(cm, stock_dir)
+    _SHA1_MEMO.clear()
     try:
         _merge_single_subsets(stage)
     except Exception:
@@ -1228,6 +1306,10 @@ def _point_colors(mesh, npts):
     if not cands or not npts:
         return None
     np = _np()
+    if np is None:
+        fast = _point_colors_flat(mesh, npts, cands)
+        if fast is not False:
+            return fast
 
     def arr(v):
         if np is not None:
@@ -1239,8 +1321,8 @@ def _point_colors(mesh, npts):
     def varies(a):
         if np is not None:
             return bool(len(a) and (a.max(axis=0) - a.min(axis=0)).max() > 1e-3)
-        first = a[0]
-        return any(abs(e[i] - first[i]) > 1e-3 for e in a[:200000] for i in range(len(first)))
+        # numpy の道と同じ「最大 − 最小 > 0.001」（Codex 通し点検 1219 No.11: 先頭からの差で見ると、選ぶカラーセットが変わることがあった）
+        return bool(a) and any(max(e[i] for e in a) - min(e[i] for e in a) > 1e-3 for i in range(len(a[0])))
 
     # カラーセットが複数あるときは、値に変化がある（＝意味のある）ものを優先する
     pv, vals = None, None
@@ -1300,6 +1382,75 @@ def _point_colors(mesh, npts):
     return None if all(abs(x - 1.0) < 1e-4 for x in flat) else flat
 
 
+def _point_colors_flat(mesh, npts, cands):
+    """_point_colors の numpy の無い環境（Unreal の Python）用: USD の配列のバイト列を array で扱う（numpy の道と同じ結果）。
+    1 要素ずつリストにすると実リグ（32 メッシュ）で 1.5 秒かかった（2026-12-19 実測）。使えない配列なら False"""
+    import array as _array
+    import sys as _sys
+    if _sys.byteorder != "little":
+        return False
+
+    def flat(v):
+        try:
+            m = memoryview(v)
+        except TypeError:
+            return None, 0
+        if m.format != "f" or m.itemsize != 4 or m.ndim != 2:
+            return None, 0
+        a = _array.array("f")
+        a.frombytes(m.tobytes())
+        return a, m.shape[1]
+
+    def varies(a, nc):
+        return any(max(a[i::nc]) - min(a[i::nc]) > 1e-3 for i in range(nc)) if len(a) else False
+
+    pv, vals, nc = None, None, 0
+    for c in sorted(cands, key=lambda x: x.GetPrimvarName()):
+        v = c.ComputeFlattened()
+        if not v:
+            continue
+        a, n_ = flat(v)
+        if a is None:
+            return False
+        if pv is None:
+            pv, vals, nc = c, a, n_
+        if varies(a, n_):
+            pv, vals, nc = c, a, n_
+            break
+    if vals is None or not len(vals):
+        return None
+    nv = len(vals) // nc
+    k4 = min(4, nc)
+    interp = pv.GetInterpolation()
+    out = _array.array("f", [1.0]) * (npts * 4)
+
+    def copy_row(dst, src):
+        for j in range(k4):
+            out[dst * 4 + j] = vals[src * nc + j]
+    if interp in ("vertex", "varying") and nv >= npts:
+        for j in range(k4):
+            out[j::4] = vals[j:npts * nc:nc]
+    elif interp == "constant":
+        for j in range(k4):
+            out[j::4] = _array.array("f", [vals[j]]) * npts
+    else:
+        counts = mesh.GetFaceVertexCountsAttr().Get() or []
+        fvi = list(mesh.GetFaceVertexIndicesAttr().Get() or [])
+        if interp == "faceVarying":
+            src = range(len(fvi))
+        else:
+            src = [f for f, c in enumerate(counts) for _ in range(c)]
+        first = {}
+        for k, pi in enumerate(fvi):
+            if pi < npts and pi not in first and src[k] < nv:
+                first[pi] = src[k]
+        for pi, s in first.items():
+            copy_row(pi, s)
+    if max(out) - 1.0 < 1e-4 and 1.0 - min(out) < 1e-4:
+        return None
+    return [round(float(x), 4) for x in out]
+
+
 def write_mesh_extras(usd_path, out_path):
     """USD の読み込みが弱いツール（Unity 2022 以前）向けに、ブレンドシェイプと頂点カラーを書き出す。
     out_path（.json）は目次、同じ名前の .bin に数値（float32 / int32、リトルエンディアン）をまとめて入れる。
@@ -1315,6 +1466,16 @@ def write_mesh_extras(usd_path, out_path):
 
     def put(values, kind="f"):
         off = len(buf)
+        if np is None and _sys.byteorder == "little":
+            # numpy の無い環境（Unreal の Python）: USD の配列（Vt）はバイト列をそのまま取り出せる（1 要素ずつ変換すると
+            # 実リグ（32 メッシュ・ブレンドシェイプ）で 1.4 秒かかった。2026-12-19 実測）
+            try:
+                m = memoryview(values)
+                if m.format == ("f" if kind == "f" else "i") and m.itemsize == 4:
+                    buf.extend(m.tobytes())
+                    return [off, m.nbytes // 4]
+            except TypeError:
+                pass
         if np is not None:
             a = np.asarray(values, dtype=np.float32 if kind == "f" else np.int32).ravel()
             data = a.astype("<f4" if kind == "f" else "<i4").tobytes()
@@ -2095,10 +2256,12 @@ def _conv_quats(v, perm, signs):
     numpy が無い・鏡映になる変換のときは None（従来の計算を使う）"""
     np = _np()
     cls = type(v)
-    if np is None or not hasattr(cls, "FromNumpy"):
-        return None
     parity = 1 if tuple(perm) in ((0, 1, 2), (1, 2, 0), (2, 0, 1)) else -1
     if parity * signs[0] * signs[1] * signs[2] != 1:
+        return None
+    if np is None:
+        return _conv_quats_flat(v, perm, signs)
+    if not hasattr(cls, "FromNumpy"):
         return None
     try:
         src = np.asarray(v)
@@ -2114,6 +2277,39 @@ def _conv_quats(v, perm, signs):
     out[:, 3] = a[:, 3]
     out[out[:, 3] < 0] *= -1.0
     return cls.FromNumpy(out.astype(src.dtype))
+
+
+def _conv_quats_flat(v, perm, signs):
+    """_conv_quats の numpy の無い環境（Unreal の Python）用。バイト列を array で扱い、計算は numpy の道と同じ（float64 で正規化 →
+    軸の入れ替え → 実部を 0 以上に）。1 個ずつ行列を経由すると、実リグ（280 本 × 120 フレーム）で 0.4 秒以上かかった。使えなければ None"""
+    import array as _array
+    import math
+    try:
+        m = memoryview(v)
+    except TypeError:
+        return None
+    code = m.format.lstrip("<=@")
+    if code not in ("f", "d") or m.ndim != 2 or m.shape[1] != 4 or not hasattr(type(v), "FromBuffer"):
+        return None
+    a = _array.array(code)
+    a.frombytes(m.tobytes())
+    out = _array.array(code, bytes(len(a) * a.itemsize))
+    sqrt = math.sqrt
+    p0, p1, p2 = perm
+    s0, s1, s2 = (float(s) for s in signs)
+    for k in range(0, len(a), 4):
+        x, y, z, w = a[k], a[k + 1], a[k + 2], a[k + 3]
+        n = sqrt(x * x + y * y + z * z + w * w) or 1.0
+        q = (x / n, y / n, z / n)
+        w = w / n
+        r0, r1, r2 = s0 * q[p0], s1 * q[p1], s2 * q[p2]
+        if w < 0:
+            r0, r1, r2, w = -r0, -r1, -r2, -w
+        out[k], out[k + 1], out[k + 2], out[k + 3] = r0, r1, r2, w
+    try:
+        return type(v).FromBuffer(memoryview(out))
+    except Exception:
+        return None
 
 
 def _swap_side(name, path_parts):

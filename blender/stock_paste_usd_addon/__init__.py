@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Stock Paste USD",
     "author": "Stock Paste USD authors",
-    "version": (4, 1, 1),
+    "version": (4, 3, 1),
     "blender": (4, 0, 0),
     "location": "3D Viewport > Sidebar (N) > Stock USD",
     "description": "Copy & paste models between DCC tools through USD",

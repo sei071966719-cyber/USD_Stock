@@ -69,7 +69,7 @@ ACCENT, ACCENT_HOVER = "#1f6fd1", "#2a7de0"
 APP_BADGE = {"maya": ("Maya", "#3a9e96"), "max": ("3ds Max", "#4a7fb0"), "blender": ("Blender", "#c9772a"),
              "houdini": ("Houdini", "#c0603a"), "nuke": ("Nuke", "#b39a2e"), "unreal": ("Unreal", "#8a8a8a"),
              "unity": ("Unity", "#6e6e6e"), "painter": ("Painter", "#a2506f")}
-KIND = {"animation": "動き", "material": "マテリアル"}
+KIND = {"animation": "Animation", "material": "Materials"}
 
 
 def _open_path(path):
@@ -177,7 +177,7 @@ class _Tiles(object):
         rows = (len(self.items) + cols - 1) // cols
         cv.configure(scrollregion=(0, 0, cols * cw, max(rows * ch + 4, 1)))
         if not self.items:
-            cv.create_text(max(cv.winfo_width(), 200) // 2, 40, text="ストックがありません", fill=DIM, font=self.font)
+            cv.create_text(max(cv.winfo_width(), 200) // 2, 40, text="Library is empty", fill=DIM, font=self.font)
 
     # 操作
     def _index(self, e):
@@ -230,18 +230,18 @@ class PartialPasteDialog(object):
     def __init__(self, parent, stock):
         self.stock, self.result = stock, None
         self.top = t = tk.Toplevel(parent)
-        t.title("一部だけ貼る - %s" % stock.name)
+        t.title("Selective Paste - %s" % stock.name)
         t.geometry("460x560")
         t.transient(parent)
-        ttk.Label(t, text="貼り付けるものにチェックを入れてください（親を選ぶと中身もすべて入ります）").pack(anchor="w", padx=8, pady=(8, 2))
+        ttk.Label(t, text="Select items to paste. Selecting a parent includes its children.").pack(anchor="w", padx=8, pady=(8, 2))
         self.filter = tk.StringVar()
         self.filter.trace_add("write", lambda *_: self._apply_filter())
         ttk.Entry(t, textvariable=self.filter).pack(fill="x", padx=8)
         fr = ttk.Frame(t)
         fr.pack(fill="both", expand=True, padx=8, pady=4)
         self.tree = ttk.Treeview(fr, columns=("n",), selectmode="browse")
-        self.tree.heading("#0", text="名前")
-        self.tree.heading("n", text="メッシュ")
+        self.tree.heading("#0", text="Name")
+        self.tree.heading("n", text="Meshes")
         self.tree.column("n", width=70, anchor="e")
         sb = ttk.Scrollbar(fr, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
@@ -256,7 +256,7 @@ class PartialPasteDialog(object):
             ttk.Label(t, text="階層を読めません: %s" % e).pack()
         for path, typ, depth, n, hidden in rows:
             pp = path.rsplit("/", 1)[0]
-            self.names[path] = path.rsplit("/", 1)[1] + ("（非表示）" if hidden else "")
+            self.names[path] = path.rsplit("/", 1)[1] + (" (Hidden)" if hidden else "")
             self.parent_of[path] = pp
             self.tree.insert(pp if self.tree.exists(pp) else "", "end", iid=path, text=self.OFF + self.names[path],
                              values=(n,), open=depth <= 1)
@@ -264,10 +264,10 @@ class PartialPasteDialog(object):
         self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
         row = ttk.Frame(t)
         row.pack(fill="x", padx=8, pady=8)
-        ttk.Button(row, text="すべて選択", command=lambda: self._set_all(True)).pack(side="left")
-        ttk.Button(row, text="すべて解除", command=lambda: self._set_all(False)).pack(side="left", padx=4)
-        ttk.Button(row, text="キャンセル", command=t.destroy).pack(side="right")
-        ttk.Button(row, text="ペースト", command=self._ok).pack(side="right", padx=4)
+        ttk.Button(row, text="Select All", command=lambda: self._set_all(True)).pack(side="left")
+        ttk.Button(row, text="Deselect All", command=lambda: self._set_all(False)).pack(side="left", padx=4)
+        ttk.Button(row, text="Cancel", command=t.destroy).pack(side="right")
+        ttk.Button(row, text="Paste", command=self._ok).pack(side="right", padx=4)
         t.grab_set()
 
     def _show(self, iid):
@@ -456,22 +456,22 @@ class StockPasteWindow(object):
                 sub.add_radiobutton(label=lab, value=k, variable=v, command=lambda: _core().set_opt(key, v.get()))
             m.add_cascade(label=title, menu=sub)
 
-        m.add_command(label="書き出し", state="disabled")
+        m.add_command(label="Export", state="disabled")
         targets_r = list(getattr(h, "RENDER_TARGETS", []) or [])
         if targets_r:
-            choice("組むマテリアル", "render_target", targets_r)
-        choice("形式", "format", [(".usdc", ".usdc（バイナリ・速い）"), (".usda", ".usda（テキスト）")])
-        check("サムネイルを作る", "thumbnail")
+            choice("Target Material", "render_target", targets_r)
+        choice("USD Format", "format", [(".usdc", "USDC (Binary)"), (".usda", "USDA (Text)")])
+        check("Generate Thumbnail", "thumbnail")
         m.add_separator()
-        m.add_command(label="貼り付け", state="disabled")
-        check("非表示のものも読む", "include_hidden")
-        check("同じ形はインスタンス", "paste_instances")
-        check("同じツールなら元のマテリアル", "native_materials")
-        check("名前空間に入れる（名前の先頭にストック名）", "namespace")
+        m.add_command(label="Paste", state="disabled")
+        check("Include Hidden", "include_hidden")
+        check("Use Instances", "paste_instances")
+        check("Restore Materials", "native_materials")
+        check("Use Namespace", "namespace")
         m.add_separator()
-        m.add_command(label="共有", state="disabled")
-        m.add_command(label="保存先を変更...", command=self.on_change_root)
-        m.add_command(label="保存先のフォルダを開く", command=lambda: _open_path(_core().stocks_dir()))
+        m.add_command(label="Sharing", state="disabled")
+        m.add_command(label="Change Location…", command=self.on_change_root)
+        m.add_command(label="Open Location", command=lambda: _open_path(_core().stocks_dir()))
         return m
 
     def _build(self):
@@ -487,22 +487,22 @@ class StockPasteWindow(object):
         e.pack(side="left", fill="x", expand=True)
         e.bind("<Return>", lambda _e: self.on_stock())
         _Tip(e, "ストックの名前（空欄で自動）")
-        ttk.Button(top, text=getattr(h, "STOCK_LABEL", "ストック"), style="Primary.TButton",
+        ttk.Button(top, text=getattr(h, "STOCK_LABEL", "Stock"), style="Primary.TButton",
                    command=self.on_stock).pack(side="left", padx=(4, 0))
         if "animation_only" not in hide:
             mb = ttk.Menubutton(top, text="▾", width=2, style="TMenubutton")
             mm = tk.Menu(mb, tearoff=0)
-            mm.add_command(label="動きだけストック", command=self.on_stock_animation)
+            mm.add_command(label="Stock Motion", command=self.on_stock_animation)
             mb["menu"] = mm
             mb.pack(side="left")
-            _Tip(mb, "動きだけストック: 選んだキャラの動き（ボーン・ブレンドシェイプ・全体の移動）だけ")
+            _Tip(mb, "Stock Motion: 選んだキャラのアニメーション（ボーン・ブレンドシェイプ・全体の移動）だけ")
 
         row = ttk.Frame(w)
         row.pack(fill="x", padx=6, pady=2)
-        ttk.Label(row, text="含める", style="Dim.TLabel").pack(side="left", padx=(0, 4))
-        for label, key, tip in (("マテリアル", "materials", "マテリアルとテクスチャを共通形式で含める"),
-                                ("動き", "animation", "再生範囲のアニメーションも書き出す"),
-                                ("リグ", "rig", "ジョイント・ウェイト・ブレンドシェイプも書き出す")):
+        ttk.Label(row, text="Include", style="Dim.TLabel").pack(side="left", padx=(0, 4))
+        for label, key, tip in (("Materials", "materials", "マテリアルとテクスチャを共通形式で含める"),
+                                ("Animation", "animation", "再生範囲のアニメーションも書き出す"),
+                                ("Rig", "rig", "ジョイント・ウェイト・ブレンドシェイプも書き出す")):
             if key in hide:
                 continue
             v = tk.BooleanVar(value=bool(_core().opt(key)))
@@ -513,7 +513,7 @@ class StockPasteWindow(object):
             _Tip(b, tip)
         for text, fn in getattr(h, "UI_EXTRA_BUTTONS", ()) or ():
             ttk.Button(row, text=text, command=fn).pack(side="left", padx=4)
-        sm = ttk.Menubutton(row, text="設定", style="TMenubutton")
+        sm = ttk.Menubutton(row, text="Settings", style="TMenubutton")
         sm["menu"] = self._settings_menu(sm)
         sm.pack(side="right")
 
@@ -536,8 +536,8 @@ class StockPasteWindow(object):
         row = ttk.Frame(bottom)
         row.pack(fill="x", padx=6, pady=(4, 2))
         if hasattr(h, "undo_last_paste"):
-            ttk.Button(row, text="取り消し", command=h.undo_last_paste).pack(side="left", padx=(0, 4))
-        ttk.Button(row, text="ペースト", style="Primary.TButton", command=self.on_paste).pack(side="left")
+            ttk.Button(row, text="Undo", command=h.undo_last_paste).pack(side="left", padx=(0, 4))
+        ttk.Button(row, text="Paste", style="Primary.TButton", command=self.on_paste).pack(side="left")
         self.status = tk.StringVar()
         ttk.Label(bottom, textvariable=self.status, style="Dim.TLabel").pack(fill="x", padx=8, pady=(0, 6))
 
@@ -608,9 +608,9 @@ class StockPasteWindow(object):
             return
         c = _core()
         n, shown, sel = len(self._stocks), len(self.list.items), len(self.list.selection())
-        parts = ["%d 件" % n if shown == n else "%d / %d 件" % (shown, n)]
+        parts = ["%d items" % n if shown == n else "%d / %d items" % (shown, n)]
         if sel:
-            parts.append("%d 件を選択" % sel)
+            parts.append("%d selected" % sel)
         self.status.set("   ".join(parts) + "   " + c.stock_location())
 
     # ---------- 操作
@@ -660,7 +660,7 @@ class StockPasteWindow(object):
         if len(st) != 1:
             _core().notify("名前を変えるストックを 1 つ選んでください", error=True)
             return
-        name = simpledialog.askstring("名前変更", "新しい名前", initialvalue=st[0].name, parent=self.win)
+        name = simpledialog.askstring("Rename", "New Name", initialvalue=st[0].name, parent=self.win)
         if name and name.strip():
             _core().rename_stock(st[0], name.strip())
             self.refresh(True)
@@ -683,7 +683,7 @@ class StockPasteWindow(object):
 
     def on_change_root(self):
         c = _core()
-        d = filedialog.askdirectory(parent=self.win, title="ストックの保存先（全アプリ共通）", initialdir=c.stock_root())
+        d = filedialog.askdirectory(parent=self.win, title="Library Location (All Apps)", initialdir=c.stock_root())
         if not d:
             return
         if c.usable_root(d) is None:
@@ -700,22 +700,22 @@ class StockPasteWindow(object):
         m = tk.Menu(self.win, tearoff=0)
         sel = self._selected()
         if sel and sel[0].meta.get("kind") == "material":
-            m.add_command(label="選択に割り当て", command=self.on_paste)
-            m.add_command(label="作るだけ", command=lambda: [c.build_material_stock(s_) for s_ in sel[:1]])
+            m.add_command(label="Assign", command=self.on_paste)
+            m.add_command(label="Create Only", command=lambda: [c.build_material_stock(s_) for s_ in sel[:1]])
         else:
-            m.add_command(label="ペースト", command=self.on_paste)
-            m.add_command(label="一部ペースト...", command=self.on_partial_paste)
+            m.add_command(label="Paste", command=self.on_paste)
+            m.add_command(label="Selective Paste…", command=self.on_partial_paste)
         m.add_separator()
-        m.add_command(label="名前変更...", command=self.on_rename)
-        m.add_command(label="フォルダを開く", command=self.on_open_folder)
+        m.add_command(label="Rename…", command=self.on_rename)
+        m.add_command(label="Open Folder", command=self.on_open_folder)
 
         def copy_path():
             if sel:
                 self.win.clipboard_clear()
                 self.win.clipboard_append(sel[0].usd_file)
-        m.add_command(label="パスをコピー", command=copy_path)
+        m.add_command(label="Copy Path", command=copy_path)
         m.add_separator()
-        m.add_command(label="削除", command=self.on_delete)
+        m.add_command(label="Delete", command=self.on_delete)
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:

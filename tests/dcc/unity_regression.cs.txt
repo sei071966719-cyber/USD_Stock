@@ -1,0 +1,398 @@
+// Unity の回帰テスト（C# の文。tests/dcc/run_regression.py が dcc-mcp の Unity ブリッジで流す）
+// テスト用プロジェクト（__TESTROOT__ の中）でなければ何もしない。一覧は tests/REGRESSION.md
+var sb = new System.Text.StringBuilder();
+var proj = System.IO.Path.GetFullPath(Application.dataPath + "/..");
+var testRoot = System.IO.Path.GetFullPath(@"__TESTROOT__").TrimEnd('\\') + "\\";
+if (!proj.Replace('/', '\\').StartsWith(testRoot, System.StringComparison.OrdinalIgnoreCase)) return "SKIP unity テスト用プロジェクト（" + testRoot + " の中）ではない: " + proj;
+const string STOCKS = @"__STOCKS__";
+var F = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public;
+var core = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.Core")).First(t => t != null);
+var names = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.UsdNames")).First(t => t != null);
+var oldRoot = SessionState.GetString("StockPasteUSD.RootOverride", "");
+SessionState.SetString("StockPasteUSD.RootOverride", STOCKS);
+System.Collections.IList list = (System.Collections.IList)core.GetMethod("List", F).Invoke(null, null);
+System.Func<string, object> Get = id => { foreach (var m in list) if ((string)m.GetType().GetField("id").GetValue(m) == id) return m; return null; };
+System.Func<string, GameObject> Paste = id => { var m = Get(id); if (m == null) throw new System.Exception("テスト用ストックがありません: " + id); return (GameObject)core.GetMethod("Paste", F).Invoke(null, new[] { m }); };
+System.Action<string, System.Func<string>> Run = (rid, fn) => {
+    try { var d = fn(); sb.Append("RESULT " + (d != null && d.StartsWith("FAIL ") ? "FAIL " + rid + " " + d.Substring(5) : "PASS " + rid + " " + d) + "\n"); }
+    catch (System.Exception e) { var x = e.InnerException ?? e; sb.Append("RESULT ERROR " + rid + " " + x.GetType().Name + ": " + x.Message + "\n"); }
+};
+var made = new List<GameObject>();
+
+// U01 / v4.1.1: Maya で動く物を 1 つだけストック → 動きが付かなかった（FindPrim）
+Run("U01_single_prim_anim", () => {
+    var go = Paste("20261219_110515_8ef0f0"); made.Add(go);
+    var clips = AnimationUtility.GetAnimationClips(go);
+    if (clips.Length == 0) return "FAIL クリップが無い";
+    clips[0].SampleAnimation(go, 0f); var a = go.transform.position.y;
+    clips[0].SampleAnimation(go, 9f / 24f); var b = go.transform.position.y;
+    return System.Math.Abs(a) < 1e-4 && System.Math.Abs(b - 0.03f) < 1e-4 ? "y " + a + " → " + b : "FAIL y " + a + " → " + b;
+});
+
+// U02 / 自動レビュー 12-19 No.2: 全角名のストックを貼ると隣の .spu_ascii_<ID> の中身まで消えた
+Run("U02_ascii_temp_keeps_others", () => {
+    var keepDir = System.IO.Path.Combine(STOCKS, "stocks", ".spu_ascii_20261219_113528_0bce2f");
+    System.IO.Directory.CreateDirectory(keepDir);
+    var keep = System.IO.Path.Combine(keepDir, "keep_me.txt"); System.IO.File.WriteAllText(keep, "x");
+    try {
+        var go = Paste("20261219_113528_0bce2f"); made.Add(go);
+        var left = System.IO.Directory.GetDirectories(System.IO.Path.Combine(STOCKS, "stocks"), ".spu_ascii_*").Length;
+        return System.IO.File.Exists(keep) && left == 1 ? "ok" : "FAIL keep=" + System.IO.File.Exists(keep) + " dirs=" + left;
+    } finally { try { System.IO.Directory.Delete(keepDir, true); } catch { } }
+});
+
+// U03 / 自動レビュー 12-19 No.4: 一覧のあとで保存先が変わると、表示中のストックを貼れなかった
+Run("U03_paste_from_listed_dir", () => {
+    var m = Get("20261219_110538_0f2405");
+    var empty = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "spu_reg_empty_root");
+    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(empty, "stocks"));
+    SessionState.SetString("StockPasteUSD.RootOverride", empty);
+    try { var go = (GameObject)core.GetMethod("Paste", F).Invoke(null, new[] { m }); made.Add(go); return go != null ? "ok" : "FAIL 貼れない"; }
+    finally { SessionState.SetString("StockPasteUSD.RootOverride", STOCKS); }
+});
+
+// U04 / P6-1: Blender のカメラ（時刻つきの値だけ）が飛んだ・腕が鏡像に曲がった（RestT・G の行列式）
+Run("U04_rigcam_camera_and_skin", () => {
+    var go = Paste("20261217_074710_656750"); made.Add(go);
+    var clip = AnimationUtility.GetAnimationClips(go)[0];
+    var cam = go.GetComponentInChildren<Camera>(true);
+    var smr = go.GetComponentInChildren<SkinnedMeshRenderer>(true);
+    var want = new[] { (1, new Vector3(2f, 1.5f, 8f), new Vector3(0f, 2f, -0.15f)), (12, new Vector3(0.130f, 1.5f, 8f), new Vector3(0.5f, 1.15f, 0.866f)),
+                       (18, new Vector3(-1.325f, 1.5f, 8f), new Vector3(0.156f, 1.813f, 0.581f)) };
+    var msg = "";
+    foreach (var w in want) {
+        clip.SampleAnimation(go, (w.Item1 - 1) / 24f);
+        var c = cam.transform.position;
+        var mesh = new Mesh(); smr.BakeMesh(mesh, true);
+        var far = mesh.vertices.Select(v => smr.transform.TransformPoint(v)).OrderByDescending(v => (v - go.transform.position).sqrMagnitude).First();
+        if ((c - w.Item2).magnitude > 0.01f) return "FAIL カメラ f" + w.Item1 + " " + c;
+        if ((far - w.Item3).magnitude > 0.02f) return "FAIL 先端 f" + w.Item1 + " " + far;
+        msg += "f" + w.Item1 + " ok ";
+    }
+    return msg;
+});
+
+// U05 / 12-17 rig_all_dcc: 動かないが休みの姿勢と違うボーンのカーブを省いて 32 cm ずれた（758 本）
+Run("U05_rig_static_curves", () => {
+    var go = Paste("20261214_215153_7c92e7"); made.Add(go);
+    var n = AnimationUtility.GetCurveBindings(AnimationUtility.GetAnimationClips(go)[0]).Length;
+    return n >= 758 ? "curves " + n : "FAIL curves " + n;
+});
+
+// U06 / レビュー 12-17 No.5: 同じ大きさで描き直した画像がコピーされなかった（NeedsCopy）
+Run("U06_needs_copy", () => {
+    var d = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "spu_reg_copy"); System.IO.Directory.CreateDirectory(d);
+    var a = System.IO.Path.Combine(d, "a.png"); var b = System.IO.Path.Combine(d, "b.png");
+    System.IO.File.WriteAllText(a, "AAAA"); System.IO.File.WriteAllText(b, "BBBB");
+    System.IO.File.SetLastWriteTimeUtc(b, System.DateTime.UtcNow.AddHours(-1));
+    var nc = core.GetMethod("NeedsCopy", F);
+    var r = (bool)nc.Invoke(null, new object[] { a, b });
+    System.IO.File.Copy(a, b, true);
+    var r2 = (bool)nc.Invoke(null, new object[] { a, b });
+    System.IO.Directory.Delete(d, true);
+    return r && !r2 ? "ok" : "FAIL " + r + " " + r2;
+});
+
+// U07 / 共通言語の統一: C# の MatLang の表が schema_v2.json と同じ
+const string REPO = @"__REPO__";
+var ml = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.MatLang")).First(t => t != null);
+var mbT = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.MaterialBuilder")).First(t => t != null);
+var exT = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.Exporter")).First(t => t != null);
+System.Func<string, object> Parse = s => mbT.GetMethod("ParseJson", F).Invoke(null, new object[] { s });
+Run("U07_matlang_matches_json", () => {
+    var def = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(REPO, "stock_paste_usd", "matlang", "schema_v2.json")));
+    var ps = (System.Collections.IList)ml.GetField("Params", F).GetValue(null);
+    var jp = (List<object>)def["params"];
+    if (ps.Count != jp.Count) return "FAIL 数 " + ps.Count + " / " + jp.Count;
+    for (int i = 0; i < jp.Count; i++) {
+        var p = (Dictionary<string, object>)jp[i]; var t = ps[i]; var tt = t.GetType();
+        var n = (string)tt.GetField("Item1").GetValue(t); var k = (char)tt.GetField("Item2").GetValue(t); var d = (double[])tt.GetField("Item3").GetValue(t); var v1 = (string)tt.GetField("Item4").GetValue(t);
+        var want = p["default"] is List<object> wl ? wl.Select(x => (double)x).ToArray() : new[] { p["default"] is bool b ? (b ? 1.0 : 0.0) : (double)p["default"] };
+        if (n != (string)p["name"] || k.ToString() != (string)p["kind"] || !d.SequenceEqual(want) || v1 != (p.TryGetValue("v1", out var pv) ? pv as string : null))
+            return "FAIL " + n + " / " + p["name"];
+    }
+    var ue = (string[])ml.GetField("UnityExpressible", F).GetValue(null);
+    var je = ((List<object>)((Dictionary<string, object>)def["expressible"])["unity"]).Cast<string>().ToArray();
+    if (!ue.SequenceEqual(je)) return "FAIL expressible";
+    if ((double)ml.GetField("NitsPerUnit", F).GetValue(null) != (double)def["display_nits_per_unit"]) return "FAIL nits";
+    return jp.Count + " params ok";
+});
+
+// U08 / 共通言語の統一: 見本の材質（金属・ガラス・SSS 肌・発光・コート・布）を Maya → Unity → 書き出し で欠けない。
+//   Unity で変えなければ元の値そのまま＋ Maya の母語層が natives に（Maya で元のマテリアルに戻る）。変えたら、変えた値だけ Unity の値
+Run("U08_fixtures_keep_through_unity", () => {
+    var tmpDir = "Assets/SPU_RegTmp"; var outDir = tmpDir + "/Materials";
+    System.IO.Directory.CreateDirectory(outDir); AssetDatabase.Refresh();
+    var cmsF = exT.GetField("_cms", F);
+    var msg = new List<string>();
+    try {
+        var kind = mbT.GetMethod("Decide", F).Invoke(null, new object[] { false });
+        foreach (var f in System.IO.Directory.GetFiles(System.IO.Path.Combine(REPO, "tests", "fixtures", "materials"), "*.json")) {
+            var org = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(f));
+            org["native"] = new Dictionary<string, object> { { "app", "maya" }, { "root", "orig_" + org["name"] } };
+            var org2 = (Dictionary<string, object>)ml.GetMethod("Upgrade").Invoke(null, new object[] { org });
+            var v1 = (Dictionary<string, object>)ml.GetMethod("ToV1").Invoke(null, new object[] { ml.GetMethod("NativeFor").Invoke(null, new object[] { org2, "unity" }) });
+            var mats = new Dictionary<string, object> { { (string)org["name"], v1 } };
+            mbT.GetMethod("ApproximateSubsurface", F).Invoke(null, new object[] { mats });     // 貼り付けと同じ（SSS は色寄せ）
+            v1["_file"] = (string)org["name"];
+            var m = (Material)mbT.GetMethod("Build", F).Invoke(null, new object[] { v1, tmpDir, outDir, null, kind });
+            mbT.GetMethod("RememberOrigin", F).Invoke(null, new object[] { m, org2, outDir });
+            System.Func<Dictionary<string, object>> Export = () => {
+                ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear();
+                exT.GetMethod("WriteMaterial", F).Invoke(null, new object[] { new System.Text.StringBuilder(), m, (string)org["name"] });
+                return (Dictionary<string, object>)((System.Collections.IDictionary)cmsF.GetValue(null))[(string)org["name"]];
+            };
+            var cm = Export();
+            var diff = (List<string>)ml.GetMethod("Edited").Invoke(null, new object[] { cm, org2, ml.GetField("Params", F).GetValue(null) is System.Collections.IEnumerable ps2 ? ps2.Cast<object>().Select(x => (string)x.GetType().GetField("Item1").GetValue(x)).ToArray() : null });
+            var nat = cm.TryGetValue("natives", out var ns) ? ((Dictionary<string, object>)ns)["maya"] as Dictionary<string, object> : null;
+            if (diff.Count > 0 || cm.ContainsKey("edited") || nat == null || (string)nat["root"] != "orig_" + org["name"])
+                return "FAIL 変えずに書き出し " + org["name"] + " 違い=" + string.Join(",", diff) + " natives=" + (nat != null);
+            // Unity で基本色を変える → base_color は Unity の値、表現できない値は元のまま、母語層は捨てる
+            var prop = m.HasProperty("_BaseColor") ? "_BaseColor" : "_Color";
+            m.SetColor(prop, new Color(0.1f, 0.9f, 0.2f));
+            var cm2 = Export();
+            var ed = cm2.TryGetValue("edited", out var e2) ? string.Join(",", ((List<object>)e2).Cast<string>()) : "";
+            if (!ed.Contains("base_color") || cm2.ContainsKey("natives")) return "FAIL 変えて書き出し " + org["name"] + " edited=" + ed;
+            foreach (var kv in org2)
+                if (kv.Key.StartsWith("subsurface_") || kv.Key.StartsWith("coat_") || kv.Key.StartsWith("transmission_") || kv.Key.StartsWith("fuzz_") || kv.Key.StartsWith("thin_film_"))
+                    if (!cm2.ContainsKey(kv.Key) || ml.GetMethod("Edited").Invoke(null, new object[] { cm2, org2, new[] { kv.Key } }) is List<string> l2 && l2.Count > 0)
+                        return "FAIL 変えて書き出し " + org["name"] + " " + kv.Key + " が欠けた";
+            msg.Add(org["name"] + " ok");
+        }
+    } finally { ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear(); AssetDatabase.DeleteAsset(tmpDir); }
+    return string.Join(" ", msg);
+});
+
+// U09 / 共通言語の統一: Unity は materials_v2 を C# の ToV1 で読むようになった。テスト用の全ストックで、
+//   Python が書いた v1 の写し（"materials"）と同じ中身になるか（前と同じマテリアルが組まれるか）
+Run("U09_csharp_tov1_equals_python", () => {
+    System.Func<object, object, string, string> Cmp = null;
+    Cmp = (a, b, path) => {
+        if (a is Dictionary<string, object> da && b is Dictionary<string, object> db) {
+            foreach (var k in da.Keys.Union(db.Keys)) {
+                if (!da.ContainsKey(k) || !db.ContainsKey(k)) return path + "/" + k + " 片方だけ";
+                var r = Cmp(da[k], db[k], path + "/" + k); if (r != null) return r;
+            }
+            return null;
+        }
+        if (a is List<object> la && b is List<object> lb) {
+            if (la.Count != lb.Count) return path + " 長さ";
+            for (int i = 0; i < la.Count; i++) { var r = Cmp(la[i], lb[i], path + "[" + i + "]"); if (r != null) return r; }
+            return null;
+        }
+        if (a is double x && b is double y) return System.Math.Abs(x - y) <= 1e-9 * System.Math.Max(1, System.Math.Abs(x)) ? null : path + " " + x + "≠" + y;
+        return Equals(a, b) ? null : path + " " + a + "≠" + b;
+    };
+    int n = 0, mats = 0;
+    foreach (var d in System.IO.Directory.GetDirectories(System.IO.Path.Combine(STOCKS, "stocks"))) {
+        var f = System.IO.Path.Combine(d, "materials.json");
+        if (!System.IO.File.Exists(f)) continue;
+        var root = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(f));
+        if (!(root.TryGetValue("materials_v2", out var v2o) && v2o is Dictionary<string, object> v2) || !(root["materials"] is Dictionary<string, object> v1)) continue;
+        n++;
+        foreach (var kv in v2) {
+            var mine = (Dictionary<string, object>)ml.GetMethod("ToV1").Invoke(null, new object[] { ml.GetMethod("Upgrade").Invoke(null, new object[] { kv.Value }) });
+            // 1219 No.5 の前に書いたストックの v1 の写しには、v2 で省略した既定値（coat_ior 1.6・fuzz_roughness 0.5）の明示が無い。その差だけ除く
+            var src = (Dictionary<string, object>)kv.Value; var old = v1[kv.Key] as Dictionary<string, object>;
+            if (old != null && !src.ContainsKey("fuzz_roughness") && !old.ContainsKey("sheen_roughness")) mine.Remove("sheen_roughness");
+            if (old != null && !src.ContainsKey("coat_ior") && mine.TryGetValue("_v2_only", out var vo) && vo is Dictionary<string, object> vod
+                && !(old.TryGetValue("_v2_only", out var oo) && oo is Dictionary<string, object> ood && ood.ContainsKey("coat_ior"))) {
+                vod.Remove("coat_ior"); if (vod.Count == 0) mine.Remove("_v2_only");
+            }
+            var r = Cmp(mine, v1[kv.Key], System.IO.Path.GetFileName(d) + "/" + kv.Key);
+            if (r != null) return "FAIL " + r;
+            mats++;
+        }
+    }
+    if (n == 0 || mats == 0) return "FAIL 比べるストックが 0 件";      // Codex 通し点検 1219 No.9: 0 件で PASS にしない
+    return n + " ストック・" + mats + " マテリアル一致";
+});
+
+// U14 / Codex 通し点検 1219 No.1・No.4・No.9: マテリアルのストックを「作るだけ」（実際の入り口 MaterialStock.CreateOnlyById）で作った .mat と
+//   UDIM のタイルごとの .mat に、貼ったときの記録（origin）が残り、書き出すと Unity が表現できない値（SSS・コート）が戻る
+Run("U14_matstock_and_udim_keep_origin", () => {
+    var msT = System.AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("StockPasteUsd.MaterialStock")).First(t => t != null);
+    var cmsF = exT.GetField("_cms", F);
+    var msg = new List<string>();
+    foreach (var id in new[] { "20261216_234752_f09b52", "20261219_200000_udim01" }) {
+        if (Get(id) == null) return "FAIL テスト用ストックがありません: " + id;
+        AssetDatabase.DeleteAsset("Assets/StockPasteUSD/stocks/" + id + "/Materials");      // 前の貼り付けの記録が残った .mat を使わない
+        var res = (List<Material>)msT.GetMethod("CreateOnlyById").Invoke(null, new object[] { id });
+        if (res.Count == 0) return "FAIL 作れない " + id;
+        var noRec = res.Where(m => { var imp = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(m)); return imp == null || imp.userData == null || !imp.userData.StartsWith("spu_origin:"); }).Select(m => m.name).ToList();
+        if (noRec.Count > 0) return "FAIL 記録が無い " + id + ": " + string.Join(",", noRec);
+        msg.Add(id.Substring(id.Length - 6) + " " + res.Count + " 個");
+        if (id.EndsWith("udim01")) {
+            // 書き出しと同じ条件（新しいストックの textures・タイル番号）で WriteMaterial を呼ぶ（Exporter のストックの書き出しの中と同じ）
+            var BF = F | System.Reflection.BindingFlags.Instance;
+            var texF = exT.GetField("_texDir", F); var tileF = exT.GetField("_tile", F);
+            var tmpTex = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "spu_u14_" + System.Guid.NewGuid().ToString("N").Substring(0, 8), "textures");
+            try {
+                foreach (var m in res) {
+                    var tile = System.Text.RegularExpressions.Regex.Match(m.name, @"_(1\d{3})$").Groups[1].Value;
+                    ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear();
+                    texF.SetValue(null, tmpTex); tileF.SetValue(null, tile);
+                    exT.GetMethod("WriteMaterial", F).Invoke(null, new object[] { new System.Text.StringBuilder(), m, "udim_skin" });
+                    texF.SetValue(null, null); tileF.SetValue(null, null);
+                    var cm = (Dictionary<string, object>)((System.Collections.IDictionary)cmsF.GetValue(null))["udim_skin"];
+                    var bcf = (string)((Dictionary<string, object>)((Dictionary<string, object>)cm["base_color"])["tex"])["file"];
+                    if (cm.ContainsKey("edited") || !cm.ContainsKey("subsurface_weight") || !cm.ContainsKey("coat_weight") || !bcf.Contains("<UDIM>"))
+                        return "FAIL UDIM " + m.name + " の書き出し: edited=" + cm.ContainsKey("edited") + " SSS=" + cm.ContainsKey("subsurface_weight") + " coat=" + cm.ContainsKey("coat_weight") + " 画像=" + bcf;
+                }
+            } finally {
+                texF.SetValue(null, null); tileF.SetValue(null, null);
+                ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear();
+                try { System.IO.Directory.Delete(System.IO.Path.GetDirectoryName(tmpTex), true); } catch { }
+            }
+        }
+    }
+    return string.Join(" / ", msg) + " すべて記録あり・UDIM の書き出しで SSS・コートが戻る";
+});
+
+// U15 / Codex 通し点検 1219 No.2・No.9: 見本の材質で、Unity で粗さだけ変えて書き出す → 粗さは Unity の値、
+//   変えていない基本色は元の値（SSS の色寄せの近似を持ち帰らない）。期待値は元の共通マテリアルと直接比べる
+Run("U15_edit_roughness_only_keeps_base_color", () => {
+    var tmpDir = "Assets/SPU_RegTmp12"; var outDir = tmpDir + "/Materials";
+    System.IO.Directory.CreateDirectory(outDir); AssetDatabase.Refresh();
+    var cmsF = exT.GetField("_cms", F);
+    var msg = new List<string>();
+    try {
+        var kind = mbT.GetMethod("Decide", F).Invoke(null, new object[] { false });
+        foreach (var f in System.IO.Directory.GetFiles(System.IO.Path.Combine(REPO, "tests", "fixtures", "materials"), "*.json")) {
+            var org = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(f));
+            var org2 = (Dictionary<string, object>)ml.GetMethod("Upgrade").Invoke(null, new object[] { org });
+            var v1 = (Dictionary<string, object>)ml.GetMethod("ToV1").Invoke(null, new object[] { org2 });
+            var mats = new Dictionary<string, object> { { (string)org["name"], v1 } };
+            mbT.GetMethod("ApproximateSubsurface", F).Invoke(null, new object[] { mats });
+            v1["_file"] = (string)org["name"];
+            var m = (Material)mbT.GetMethod("Build", F).Invoke(null, new object[] { v1, tmpDir, outDir, null, kind });
+            mbT.GetMethod("RememberOrigin", F).Invoke(null, new object[] { m, org2, outDir });
+            var sp = m.HasProperty("_Smoothness") ? "_Smoothness" : "_Glossiness";
+            if (!m.HasProperty(sp)) continue;
+            m.SetFloat(sp, m.GetFloat(sp) > 0.5f ? 0.1f : 0.9f);
+            ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear();
+            exT.GetMethod("WriteMaterial", F).Invoke(null, new object[] { new System.Text.StringBuilder(), m, (string)org["name"] });
+            var cm = (Dictionary<string, object>)((System.Collections.IDictionary)cmsF.GetValue(null))[(string)org["name"]];
+            var ed = cm.TryGetValue("edited", out var e2) ? ((List<object>)e2).Cast<string>().ToList() : new List<string>();
+            if (!ed.Contains("specular_roughness")) return "FAIL " + org["name"] + " 粗さの変更が edited に無い: " + string.Join(",", ed);
+            var bcDiff = (List<string>)ml.GetMethod("Edited").Invoke(null, new object[] { cm, org2, new[] { "base_color", "geometry_opacity" } });
+            if (bcDiff.Count > 0) return "FAIL " + org["name"] + " 変えていない " + string.Join(",", bcDiff) + " が元の値でない";
+            msg.Add(org["name"] + " ok");
+        }
+    } finally { ((System.Collections.IDictionary)cmsF.GetValue(null)).Clear(); AssetDatabase.DeleteAsset(tmpDir); }
+    if (msg.Count == 0) return "FAIL 見本が 0 件";
+    return string.Join(" ", msg);
+});
+
+// U16 / Codex 通し点検 1219 No.5・No.10: C# の版の読み方と v2 → v1 → v2 の既定値が Python（tests/test_matlang_schema.py）と同じ
+Run("U16_matlang_version_and_defaults", () => {
+    System.Func<string, Dictionary<string, object>> P = s => (Dictionary<string, object>)Parse(s);
+    int V(string s) => (int)ml.GetMethod("Version").Invoke(null, new object[] { P(s) });
+    if (V("{\"schema\":2.0}") != 2 || V("{\"schema\":2}") != 2 || V("{\"schema\":2.5}") != 1 || V("{}") != 1) return "FAIL 版の読み方";
+    var b = (Dictionary<string, object>)ml.GetMethod("Upgrade").Invoke(null, new object[] { ml.GetMethod("ToV1").Invoke(null, new object[] { P("{\"schema\":2,\"coat_weight\":{\"value\":1.0},\"fuzz_weight\":{\"value\":1.0}}") }) });
+    double Val(Dictionary<string, object> d, string k) => (double)((Dictionary<string, object>)d[k])["value"];
+    if (Val(b, "coat_ior") != 1.6 || Val(b, "fuzz_roughness") != 0.5) return "FAIL v2→v1→v2 " + Val(b, "coat_ior") + " " + Val(b, "fuzz_roughness");
+    var old = (Dictionary<string, object>)ml.GetMethod("Upgrade").Invoke(null, new object[] { P("{\"coat_weight\":{\"value\":1.0},\"sheen_weight\":{\"value\":1.0}}") });
+    if (Val(old, "coat_ior") != 1.5 || Val(old, "fuzz_roughness") != 0.3) return "FAIL 古い v1 の既定値";
+    return "ok";
+});
+
+// U10: 実リグ（Maya・280 本・212 フレーム）を貼り、選んだ骨のワールド位置を書き出す（"RIGDUMP {...}"。比べるのは実行役。基準は元の USD）
+//   クリップの 0 秒 = ストックの最初のフレーム（1）
+Run("U10_rig_motion_dump", () => {
+    const string RIGREF = @"__RIGREF__";
+    if (!System.IO.File.Exists(RIGREF)) return "基準が無いので省略";
+    var rref = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(RIGREF));
+    var go = Paste("__RIGSTOCK__"); made.Add(go);
+    var clip = AnimationUtility.GetAnimationClips(go)[0];
+    var all = go.GetComponentsInChildren<Transform>(true);
+    var frames = ((List<object>)rref["frames"]).Select(x => (int)(double)x).ToList();
+    var js = new System.Text.StringBuilder("{");
+    int nf = 0;
+    foreach (var f in frames) {
+        clip.SampleAnimation(go, (f - 1) / 24f);
+        js.Append(nf++ > 0 ? ", " : "").Append("\"" + f + "\": {");
+        int nj = 0;
+        foreach (var kv in (Dictionary<string, object>)rref["joints"]) {
+            var n = (string)((Dictionary<string, object>)kv.Value)["name"];
+            var t = all.FirstOrDefault(x => x.name == n || x.name.EndsWith(":" + n) || (string)names.GetMethod("Decode", F).Invoke(null, new object[] { x.name }) == n);
+            if (t == null) continue;
+            var p = t.position;
+            js.Append(nj++ > 0 ? ", " : "").Append("\"" + n + "\": [" + p.x.ToString("R") + ", " + p.y.ToString("R") + ", " + p.z.ToString("R") + "]");
+        }
+        js.Append("}");
+    }
+    js.Append("}");
+    sb.Append("RIGDUMP " + js + "\n");
+    return "書き出し " + frames.Count + " フレーム";
+});
+
+// U11: 頂点キャッシュ（Blender の波 441 頂点・24 フレーム。Unity は複数フレームのブレンドシェイプ）を貼り、
+//   フレームごとの頂点のワールド位置を __PCOUT__ に書き出す（比べるのは実行役の pc_compare。基準は元の USD）
+Run("U11_point_cache_dump", () => {
+    const string PCREF = @"__PCREF__", PCOUT = @"__PCOUT__";
+    if (!System.IO.File.Exists(PCREF)) return "基準が無いので省略";
+    var pref = (Dictionary<string, object>)Parse(System.IO.File.ReadAllText(PCREF));
+    var go = Paste("__PCSTOCK__"); made.Add(go);
+    var clip = AnimationUtility.GetAnimationClips(go)[0];
+    var frames = ((List<object>)pref["frames"]).Select(x => (int)(double)x).ToList();
+    var js = new System.Text.StringBuilder("{"); int nm = 0;
+    foreach (var n in ((Dictionary<string, object>)pref["meshes"]).Keys) {
+        var smr = go.GetComponentsInChildren<SkinnedMeshRenderer>(true).FirstOrDefault(r => r.name == n || r.name.EndsWith(":" + n) || (string)names.GetMethod("Decode", F).Invoke(null, new object[] { r.name }) == n);
+        if (smr == null) return "FAIL メッシュが無い（SkinnedMeshRenderer）: " + n;
+        js.Append(nm++ > 0 ? ", " : "").Append("\"" + n + "\": {"); int nf = 0;
+        foreach (var f in frames) {
+            clip.SampleAnimation(go, (f - 1) / 24f);
+            var mesh = new Mesh(); smr.BakeMesh(mesh, true);
+            var m = Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
+            js.Append(nf++ > 0 ? ", " : "").Append("\"" + f + "\": [");
+            js.Append(string.Join(", ", mesh.vertices.Select(v => { var p = m.MultiplyPoint3x4(v); return "[" + p.x.ToString("R") + ", " + p.y.ToString("R") + ", " + p.z.ToString("R") + "]"; })));
+            js.Append("]");
+            UnityEngine.Object.DestroyImmediate(mesh);
+        }
+        js.Append("}");
+    }
+    js.Append("}");
+    System.IO.File.WriteAllText(PCOUT, js.ToString());
+    return "書き出し " + nm + " メッシュ";
+});
+
+// U12 / P7 C-4: Humanoid 用に名前を付け替えた（"<名前>_Skeleton"・"<名前>_2"）あと、頂点キャッシュ・ボーンの動きの付け先が
+//   見つからなかった。Blender の最終確認のストック（腕のリグ・頂点キャッシュの波）を Humanoid オンで貼り、
+//   ① 付け替えが起きた ② クリップのカーブが全部シーンの物を指す ③「見つかりません」の警告が無い ④ 波とボーンが動く
+Run("U12_humanoid_renamed_targets", () => {
+    var hum = mbT.GetProperty("Humanoid", F); var oldHum = (bool)hum.GetValue(null);
+    var warn = new List<string>();
+    Application.LogCallback cb = (msg, st, type) => { if (msg.Contains("StockPasteUSD") && (msg.Contains("見つかりません") || msg.Contains("対応が取れません"))) warn.Add(msg); };
+    hum.SetValue(null, true);
+    Application.logMessageReceived += cb;
+    GameObject go;
+    try { go = Paste("20261217_084209_19d88d"); made.Add(go); }
+    finally { Application.logMessageReceived -= cb; hum.SetValue(null, oldHum); }
+    var renamed = go.GetComponentsInChildren<Transform>(true).Where(t => t.name.EndsWith("_Skeleton") || System.Text.RegularExpressions.Regex.IsMatch(t.name, "_[0-9]+$") && !t.name.StartsWith("zoo_")).Select(t => t.name).ToList();
+    if (!renamed.Any(n => n.EndsWith("_Skeleton"))) return "FAIL 付け替えが起きていない（テストの前提が変わった）: " + string.Join(",", renamed.Take(5));
+    if (warn.Count > 0) return "FAIL 警告: " + warn[0];
+    var clip = AnimationUtility.GetAnimationClips(go)[0];
+    var bind = AnimationUtility.GetCurveBindings(clip);
+    var dangling = bind.Where(b => AnimationUtility.GetAnimatedObject(go, b) == null).Select(b => b.path + "." + b.propertyName).ToList();
+    if (dangling.Count > 0) return "FAIL 付け先の無いカーブ " + dangling.Count + ": " + dangling[0];
+    var pc = bind.Where(b => b.propertyName == "blendShape.pointcache").ToList();
+    if (pc.Count == 0) return "FAIL 頂点キャッシュのカーブが無い";
+    var arm = go.GetComponentsInChildren<SkinnedMeshRenderer>(true).FirstOrDefault(r => r.bones != null && r.bones.Length > 1);
+    if (arm == null) return "FAIL 腕のスキンが無い";
+    // 腕の形（スキンで曲げたあとの頂点）がいちばん大きく動いた量（ボーンの根元の位置は、親だけ回ると動かないので形で見る）
+    System.Func<float, Vector3[]> Bake = t => { clip.SampleAnimation(go, t); var mm = new Mesh(); arm.BakeMesh(mm, true); var v = mm.vertices.Select(x => arm.transform.TransformPoint(x)).ToArray(); UnityEngine.Object.DestroyImmediate(mm); return v; };
+    var va = Bake(0f); var vb = Bake(11f / 24f);
+    var moved = va.Zip(vb, (p, q) => (p - q).magnitude).Max();
+    var tip = arm.bones.Last(); var a = Vector3.zero; var b2 = Vector3.right * moved;
+    var w = go.GetComponentsInChildren<SkinnedMeshRenderer>(true).First(r => r.sharedMesh != null && r.sharedMesh.GetBlendShapeIndex("pointcache") >= 0);
+    clip.SampleAnimation(go, 0f); var w0 = w.GetBlendShapeWeight(w.sharedMesh.GetBlendShapeIndex("pointcache"));
+    clip.SampleAnimation(go, 11f / 24f); var w1 = w.GetBlendShapeWeight(w.sharedMesh.GetBlendShapeIndex("pointcache"));
+    if ((a - b2).magnitude < 0.01f) return "FAIL ボーンが動かない " + tip.name;
+    if (System.Math.Abs(w1 - w0) < 1e-3) return "FAIL 波が動かない";
+    return "付け替え " + string.Join(",", renamed.Where(n => n.EndsWith("_Skeleton"))) + "・カーブ " + bind.Length + "・腕の先 " + (a - b2).magnitude.ToString("F3") + " m・波 " + w0.ToString("F1") + "→" + w1.ToString("F1");
+});
+
+foreach (var go in made) if (go) UnityEngine.Object.DestroyImmediate(go);
+SessionState.SetString("StockPasteUSD.RootOverride", oldRoot);
+return sb.ToString();

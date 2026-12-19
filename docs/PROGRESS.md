@@ -2,6 +2,207 @@
 
 新しい順に書く。1 項目 = 日付・フェーズ・やったこと・次にやること。
 
+## 2026-12-20 03:25 v4.3.1: Max の動きだけ貼るの自動の戻し・UI B（Stock の表記・点検 7 件）の取り込み（Claude Code。ここで止める）
+### 1. 自動レビュー 2340（4 件・テスト用の道具）→ `_review\auto\triage_20261220_0215.md`
+- 4 件とも本物。tests/dcc/unreal_accuracy.py（読み直しで記録が消える・作ったフォルダの後始末・自分の作ったものだけ高精度）、tests/dcc/ue_accuracy.py（失敗で後始末・部品の対応の重複/欠け・面の向きを三角形ごと）を直して同じ再現で確認
+### 2. 3ds Max「動きだけ貼る」の自動の戻し（R48）
+- 再現: テスト用シーン（実リグ）で 3 フレーム目にわざと例外 → 直す前は 297 ノードにキーが 6 個ずつ残った
+- 直した: host_max.py `_AnimRollback`・`apply_animation`・`_apply_animation_body`・`_apply_animation_write`・`_ANIM_SIG_MXS`
+  - 元に戻すの記録が開いていなければ theHold.Begin → 失敗で Cancel（キー・姿勢とも完全に元通り）
+  - 開いていれば（スクリプトの中など。Cancel すると貼る前の操作まで戻ったので使わない）貼る前の写しで戻す: キーのあったノードは写したコントローラー、キーの無かったノードはキーを消してコントローラーの値を戻す
+  - 戻せなかったものがあれば名前を出して知らせる。成功のときは前と同じ
+- 試した中でだめだったもの（記録）: ノードの transform のコントローラーごと入れ替え → 凍結した変換で 4.1 単位ずれ／世界の行列で戻す → 1e-7 の丸め／末端のコントローラーだけ入れ替え → 回転がずれる
+- 回帰テスト: X13_anim_failure_rolls_back（記録が開いていない: キー・姿勢とも差 0）、X13b_…_hold_open（記録が開いている: キーは同じ、姿勢は相対 9e-6 = MAXScript の表示の有効 6 桁の丸め以内、基準 1e-5）。REGRESSION.md に R48・R49
+### 3. UI B（Codex の `_ui_b\work`: Store → Stock・`ui_a_review_20261219.md` の 7 件）
+- 差分を全部読んだ: Python・.ms・Export.cs は文字列以外のトークン列が base と同一、StockPasteUsd.cs は表示 2 か所＋Settings の幅を CalcSize にする 3 行、BOM・改行・文字化けなし、変わった文字列はどこからも名前で参照されていない → `_review\codex_code_checked.md` に 4 行
+- 取り込み: 11 ファイル（README・max/stockPasteUSD_startup.ms・host_blender/maya/nuke/painter/unreal.py・ui.py・ui_tk.py・unity/StockPasteUsd.cs・StockPasteUsdExport.cs）。3 方向で衝突 0、work と同一。docs は取り込まない
+- 画面 `_test\matrix\ui_b\ui_b_capture.md`: Unity（Settings ▾ が欠けない・メニュー Stock Selection・コンパイル OK）・Unreal・Maya・Max・Blender すべて「Stock」。ユーザーのシーンには触れていない
+### 4. 確認と配布物
+- `--full --strict`: **85 件すべて PASS**（527 秒）`_test\regression_full_20261220_032017.log`
+- 版 4.3.1: 1 ファイルずつ Edit（__init__.py・Maya プラグイン・Setup.cs 2 か所・StockPasteUsd.cs・install.ps1・Blender の bl_info・README の題と .mod の行と v4.3.1 の節）→ 書き換え前との差分が版の行だけ・構文 OK。Setup.exe 4.3.1.0
+- `D:\StockPasteUSD\StockPasteUSD_v4.3.1.zip`（63 ファイル）SHA256 `AAB12B85D86C45A136923F7D3C21FE1DA79EB5DCC265FAF6E8B7EE99F8F01283`、`D:\StockPasteUSD\RELEASE_NOTES_v4.3.1.md`（v4.0.0 からのまとめ。GitHub の Release の本文にそのまま使える）
+- 展開 `_test\unzip_v431_20261220_032025` → -List OK → ProgramData をバックアップ `_test\backup_programdata_20261220_032025` → `install.ps1 -Targets blender:5.2`（0）→ zip と一致（インストーラ自身の 8 個と .gitignore は前と同じく写さない）→ Setup.exe の題「Stock Paste USD 4.3.1 セットアップ」
+- GitHub への push・Release はしていない（チャット側の Claude）
+### 直したファイル
+stock_paste_usd/host_max.py、tests/dcc/max_regression.py、tests/dcc/unreal_accuracy.py、tests/dcc/ue_accuracy.py、tests/REGRESSION.md、版の 7 ファイル、UI B の 11 ファイル、StockPasteUSD_Setup.exe
+### 次にやること
+- Codex: host_max.py の戻しの点検（Claude Code の変更）
+- 要確認のまま: Control Rig の骨の位置 0.023 cm（v4.3.0 から）
+
+## 2026-12-19 23:40 v4.3.0: UE 5.7 の精度・A 案（UI の英語化）の取り込み・自動レビュー 7 件（Claude Code。ここで止める）
+### 1. UE 5.7 の精度（`_test\ue57_accuracy\ue57_accuracy.md` の末尾に「結果」の表 74 行）
+- 測り方: `tests/dcc/ue_accuracy.py`（pxr で元の USD を評価）＋ `tests/dcc/unreal_accuracy.py`（テスト用 SPU_Test の中）。最終の通し `_test\ue57_accuracy\run_final_20261219_225910`
+- 結果: モデル 16 合格＋仕様の制限 2（法線 8 bit 0.28°。16 bit で 0.0013°）／スキン＋骨 4 合格＋仕様の制限 1（f164 の w≈0 で 0.017 cm）／カメラ 18 合格／ライト 7 合格／材質 15 合格＋仕様の制限 1（Rec.709 外の基本色）／頂点キャッシュ 3 合格＋欠測 1（頂点を読む API 無し）／**Control Rig 5 合格＋不合格 1（骨の位置 0.023 cm。回転・変形した点は基準内）→ 要確認（原因未特定・直していない）**
+- 直したもの（再現 → 直す → 同じ手順で再測定）:
+  - アニメーションの圧縮が ACL（非可逆）で骨 0.19°・点 0.97 cm → 劣化しない圧縮設定を作って付ける（`_set_lossless_bone_compression`。set_editor_property で再圧縮まで）→ 0.027°・0.018 cm
+  - 正投影の幅のアニメが最初の値だけ（600 cm ずれ）→ OrthoWidth の float トラック（`_ortho_width_track`）→ 0.00002 cm
+- 回帰テスト: E07（圧縮設定）・E08（正投影の幅のトラック）・E09_accuracy_<機能>（--full で精度を測る。Control Rig は除く）、REGRESSION.md に R45〜R47 と「Unreal の貼り付け精度」の節
+### 2. A 案（UI の英語化）
+- Codex の `_ui_a\work` の差分 14 ファイルを全部読んだ（文字列以外のトークン列が base と同一・構文・BOM/改行・文字化けを機械照合、変わった文字列は全部目で確認）→ `_review\codex_code_checked.md` に 13 行
+- 取り込み: コード 11 ファイル全部（v4.0 の host_unreal.py は UE 精度の修正と 3 方向で合成・衝突 0）、README は 92 行（6 行は取り込まず）。docs は取り込まない
+- 直してほしいもの → `_review\ui_a_review_20261219.md`（Codex 向け: README の誤置換・過去の版の見出しの書き換え、Painter の日本語の残り、**Unity の「Settings」ボタンの幅が足りず切れる**）
+- 画面の確認 `_test\matrix\ui_a\ui_a_capture.md`: Unreal・Unity はテスト用プロジェクトで撮影、Maya・Max は mayapy で ui.py の窓を組み立てて画像と全メニューの文字、Blender は自分で起動した Blender（新規・保存しない）。ユーザーの Maya / Max / Blender には触れていない
+### 3. 自動レビュー 1833（3 件）・2153（4 件）の判定 → `_review\auto\triage_20261219_2318.md`
+- 7 件とも再現して直し、同じ再現で確認（再現スクリプト `_test\review_20261219\repro_auto*.py`・`repro_auto_unity_udim.cs.txt`）。2153-2 は Max の API が実際に失敗する条件だけ要確認
+### 4. 回帰テスト
+- 単体: test_matlang_schema 17・test_usdkit_fast 10・test_regression_core 5 すべて PASS
+- `--full --strict`（全部を直したあと）: **83 件すべて PASS**（FAIL・ERROR・SKIP 0、535 秒）`_test\regression_full_20261219_232959.log`。E07・E08・E09（モデル・スキン＋骨・カメラ・ライト・材質・頂点キャッシュ）、Max X08〜X12、Unity U14〜U16 を含む
+- その前の通し（自動レビューの修正の前）は Unreal がメモリ 28 GB で SKIP → テスト用 Unreal を再起動して流し直した
+### 5. v4.3.0 の配布物
+- 版: 1 ファイルずつ Edit（stock_paste_usd/__init__.py・maya/plug-ins/stockPasteUSD.py・setup_src/StockPasteUSD_Setup.cs 2 か所・unity/StockPasteUsd.cs・install.ps1・blender の bl_info・README）→ 置き換え前との差分が版の行だけ・Python の構文・PowerShell の構文エラー 0 を確認。Setup.exe を build_setup.bat で作り直し（4.3.0.0）
+- `D:\StockPasteUSD\StockPasteUSD_v4.3.0.zip`（63 ファイル。開発用は入れない）、SHA256 `CB0F7CF335D7DBFC243D231ABFE71689775C2B086301444396ADF442AE04CBA5`（`.sha256` も）、`D:\StockPasteUSD\RELEASE_NOTES_v4.3.0.md`
+- 展開（`_test\unzip_v430_20261219_233927`）→ `install.ps1 -List` OK → ProgramData をバックアップ（`_test\backup_programdata_20261219_233927`）→ `install.ps1 -Targets blender:5.2`（終了コード 0）→ 入れたものが zip と一致（違うのはインストーラが自分では写さない install.ps1 など 8 個。12/06 のまま、前の版と同じ）→ Setup.exe が「Stock Paste USD 4.3.0 セットアップ」で起動
+- GitHub への push・Release はしていない（ユーザーが後で）
+### 次にやること
+- Codex: `_review\ui_a_review_20261219.md` の 7 件（README の 6 行・Painter・Unity の Settings の幅）
+- Control Rig の 0.023 cm の原因（要確認。ベイクの経路で局所回転に 0.016° の飛び）
+- 自動レビュー 2153-2 の Max の API が実際に失敗する条件（要確認）
+### 気づいたこと
+- 画面に「オートデスク MAYA 2026 エラー報告」の窓が 30 個以上出たまま（今日の mayapy のテストで落ちたぶん。今回の撮影の試しで 1 つ増えた）。閉じてよいかはユーザーに任せる
+- Blender の撮影の 1 回目で `bpy.ops.wm.quit_blender` を使ったため、Blender が `%TEMP%\quit.blend` を書いた（2 回目からは os._exit）
+- テスト用 Unreal は 28 GB で SKIP になったので再起動した（「パッケージを復元」は Esc でスキップ。中身はテストの貼り付けの残りだけ）
+### 直したファイル（全部）
+- 本体: stock_paste_usd/host_unreal.py（圧縮設定・正投影の幅・メニューの英語名）・stock_paste_usd/core.py（失敗の知らせにホストの警告）・stock_paste_usd/host_max.py（インスタンスを調べられない記録・Skin を読めないときの判断・A 案の表示名）・
+  stock_paste_usd/ui.py・ui_tk.py・host_blender.py・host_maya.py・host_nuke.py・host_painter.py（A 案の表示名）・stock_paste_usd/__init__.py（4.3.0）、
+  unity/StockPasteUsd.cs（A 案・4.3.0）・unity/StockPasteUsdExport.cs（A 案・UDIM の 2 件）、max/stockPasteUSD_startup.ms（A 案）、maya/plug-ins/stockPasteUSD.py・blender/stock_paste_usd_addon/__init__.py・install.ps1・setup_src/StockPasteUSD_Setup.cs・StockPasteUSD_Setup.exe（4.3.0）、README.md
+- テスト: tests/dcc/ue_accuracy.py・tests/dcc/unreal_accuracy.py（新規）・tests/dcc/unreal_regression.py（E07・E08）・tests/dcc/run_regression.py（E09・DONE の見方）・tests/dcc/run_speed.py・tests/dcc/speed_probe.py・tests/REGRESSION.md
+
+## 2026-12-19 21:55 v4.2.0: Max の隠れた失敗・Codex 通し点検の判定・--full・配布物（Claude Code。ここで止める）
+### 1. 3ds Max で失敗が黙って隠れていた 2 か所（ユーザー指示 19:14）
+- 直す前に失敗を起こして再現（`max X09` / `X10` が FAIL）→ 直して同じテストで PASS
+  - ストック時のインスタンスの一時的な個別化: 個別にしたその場で記録し、必ず finally で戻す。個別にできない・戻せないは「ストックを保存しました（要確認）」とストックの情報に出す（core が `o["warnings"]` を足す）。戻せずにストックも失敗したときは別に知らせる
+  - マテリアルの割り当て: 組めないものだけ飛ばして残りは割り当て、最後に一覧で知らせる（前は pymxs.undo が例外を握りつぶし、残りも割り当てられず知らせも無かった）
+### 2. Codex 通し点検 `_review\codex_verify_20261219_1911.md` の判定 → `_review\triage_codex_verify_20261219.md`
+- 本物 9（01・02・03・04・05・08・09・10・11）→ 全部再現して直し、同じ手順で確認。07 は本物（グローバルの解放を直した）＋自動で戻すかは**要確認**。06 は誤り（上書きしても中身は同じバイト列、実測）
+- Max の 03・07 と上の X09・X10 は、同じテストを**直す前のインストール版と開発版で流して比べた**（`_test\review_20261219\repro_codex1219_max.py`: 直す前 4 件 FAIL → 直した後 4 件 PASS）
+- 直す途中で見つかったこと: UDIM のタイルの .mat に記録を付けると、書き出しの画像の入れ直しが `<UDIM>` のパスで「Illegal characters in path」で止まった（Unity の Mono）→ BundleSrc で `<UDIM>` を記号に置き換えて扱う。記録の画像の名前も書き出しと同じ `<UDIM>` の形に
+- テスト用の UDIM のストックを作った: `_test\stocks\stocks\20261219_200000_udim01`（2 タイル・SSS とコート）
+### 3. 回帰テスト
+- `--full --strict`: 73 件中 72 PASS・ERROR 1（MUM1: mayapy が Arnold の読み込み中に止まった。揺れ）→ `--full --only maya,unity --strict` で 42 件全部 PASS（MUM1〜3 も）。普段の 12 件 PASS
+- テスト用 Unreal のメモリが 21.7 GB で SKIP になったので、テスト用 Unreal（_test\unreal\SPU_Test）を再起動（「パッケージを復元」はスキップ。テストの残りのアセットだけ）→ Unreal も全部 PASS
+- 実行役の直し: 書き間違えた `--only` は終了コード 2、`--strict` で SKIP があれば 3。mayapy が動きだけのストックを作れなかったら 1 回だけ流し直す（表示する）
+### 4. v4.2.0 の配布物
+- 版: stock_paste_usd/__init__.py・maya/plug-ins/stockPasteUSD.py・setup_src/StockPasteUSD_Setup.cs・unity/StockPasteUsd.cs・install.ps1・blender の bl_info・README（v4.2.0 の変更点・Maya の .mod の行）・StockPasteUSD_Setup.exe（4.2.0.0 を build_setup.bat で作り直し）
+- `D:\StockPasteUSD\StockPasteUSD_v4.2.0.zip`（63 ファイル。CLAUDE.md・AGENTS.md・docs・tests・_claude_prompt*・.git・.claude・__pycache__ は入れない）、
+  SHA256 `72D1163730EC3AC9874287DE260F444AEECD21CD3F9F89300C14D927018D11E9`（`.sha256` も置いた）、`D:\StockPasteUSD\RELEASE_NOTES_v4.2.0.md`
+- 展開（`_test\unzip_v420_20261219_215214`）→ `install.ps1 -List` OK → ProgramData をバックアップ（`_test\backup_programdata_20261219_215214`）→ 展開したものから `install.ps1 -Targets blender:5.2`（終了コード 0）→ 入ったものが zip と一致・Setup.exe が「Stock Paste USD 4.2.0 セットアップ」で起動
+- **注意（作業中の事故）**: 版の書き換えで PowerShell の配列が平たくなり、5 ファイル（install.ps1・Maya プラグイン・unity/StockPasteUsd.cs・Blender の __init__.py・stock_paste_usd/__init__.py）の 1 文字が全部置き換わった。
+  壊す前と完全に同じ写し（ProgramData・4.1.1 の zip。同じ置き換えをすると今のファイルと一致することで確認）から戻し、版だけ Python で直した。Setup.cs は壊れていない（4.1.1 の zip との差は版の 2 行だけ）
+- GitHub への push・Release はしていない（ユーザーが後で）
+### 直したファイル（全部）
+- 本体: stock_paste_usd/host_max.py・stock_paste_usd/core.py・stock_paste_usd/matlang/schema.py・stock_paste_usd/usdkit.py・stock_paste_usd/__init__.py、
+  unity/StockPasteUsdMatLang.cs・StockPasteUsdMatStock.cs・StockPasteUsdMaterials.cs・StockPasteUsdExport.cs・StockPasteUsd.cs、maya/plug-ins/stockPasteUSD.py、blender/stock_paste_usd_addon/__init__.py、install.ps1、setup_src/StockPasteUSD_Setup.cs、StockPasteUSD_Setup.exe、README.md
+- テスト: tests/dcc/max_regression.py（X09〜X12）・tests/dcc/unity_regression.cs.txt（U14〜U16・U09 の 0 件）・tests/dcc/run_regression.py・tests/test_matlang_schema.py（3 件）・tests/test_usdkit_fast.py（1 件）・tests/REGRESSION.md（R37〜R44）
+- 記録・道具: _review/triage_codex_verify_20261219.md、_test/review_20261219/repro_codex1219_max.py、_test/stocks/stocks/20261219_200000_udim01
+### 次（ユーザーに報告済み）
+- 要確認: Max の「動きだけ貼る」が途中で止まったとき、書いたところまでのキーは残る（失敗は知らせる）。画面のある Max で Ctrl+Z 1 回で全部戻るか未確認。自動で戻すかはユーザーが決める
+- Codex: 今回の本体の変更の点検（host_max.py・core.py・schema.py・Unity の C# 4 本）
+- GitHub への push・Release（ユーザー）
+
+## 2026-12-19 18:40 ストックとペーストの速さ・自動点検 1606 / 1625（Claude Code。ここで止める → Codex が点検）
+### 直す前 → 直した後（秒。詳しくは `_test\matrix\speed.md`）
+| ソフト・操作（実リグ rig） | 直す前 | 直した後 | 倍率 |
+|---|---|---|---|
+| Unreal ストック | 1.91 | 0.28 | 6.8 倍 |
+| Blender ストック | 2.12 | 1.34 | 1.6 倍 |
+| Maya ストック（mayapy） | 8.73 | 8.09 | 1.08 倍 |
+| Max ストック | 1.71 | 1.62 | 1.06 倍 |
+| Max 動きだけ貼る（適用） | 9.35 | 8.51 | 1.10 倍 |
+| Unity ペースト（同じ時間帯に新旧の C# で） | 5.82 | 5.15 | 1.13 倍 |
+| ペースト（Blender / Maya / Max / Unreal） | 1.3 / 2.5 / 14.7 / 14.5 | 変わらない | — |
+- 速くならなかったところは、ほぼ各ソフトの USD の読み込み・画像のデコード・Max のキー作成（理由は speed.md の表）。
+  前に書いた Unity の「13.45 秒」はエディターを起動して最初の貼り付けで、同じ条件で比べると 5.82 秒だった（画像の 2 回読み込みの差は小さかった）
+- 直したこと: ① テクスチャのハッシュを並列に（usdkit `prehash_files`。覚えるのは 1 回のストックの中だけ）② numpy の無いときの一括処理（Unreal）
+  ③ Unity: オパシティの画像をまとめて作る・画像の使い方を Refresh の前に決める ④ Max の動きの書き込みを MAXScript の 1 関数に（結果は差 0.0）
+- **ついでに直った不具合**: Max で「キーを消す → 動きを貼る → リセット」で MAXScript の GC エラー 14 件・続けて貼ると止まる → ④で 0 件（triage の追加 2）
+### 自動点検 1606 / 1625
+- `_review\auto\triage_20261219_1650.md`: 1606-1〜5・1625-1〜3 すべて本物 → 直して同じ再現で確認。追加 1（pymxs.undo が例外を握りつぶす → apply_animation だけ `_undo_raise`）・追加 2（上）
+- 要確認として報告: host_max.py のほかの `pymxs.undo`（書き出しのインスタンスの一時変更・マテリアルの割り当て）も例外を握りつぶしている。直すと振る舞いが変わるので今回は触っていない
+### テスト
+- `--full`: Unity / Unreal を含め 62 PASS ＋ ERROR 1（mayapy が動きだけのストックを作る途中で落ちた。直接流すと作れた → 揺れ）→ Blender / Maya / Max をもう一度 `--full`: 45 件全部 PASS（B09 / M07 / X08 も）。普段の 12 件 PASS
+- インストール先を更新（バックアップ `_test\backup_programdata_20261219_183248`、install.ps1 -Targets blender:5.2）。版は 4.1.1 のまま、push・Release なし
+### 直したファイル（全部）
+- 本体: stock_paste_usd/usdkit.py・stock_paste_usd/host_max.py・unity/StockPasteUsd.cs・unity/StockPasteUsdMaterials.cs・unity/StockPasteUsdExport.cs・unity/StockPasteUsdAnim.cs
+- テスト: tests/test_texcache.py・tests/test_usdkit_fast.py（新規）・tests/dcc/run_speed.py（新規）・tests/dcc/speed_probe.py（新規）・tests/dcc/unity_speed.cs.txt（新規）・
+  tests/dcc/run_regression.py・tests/dcc/unreal_rig.py・tests/dcc/unreal_regression.py・tests/dcc/maya_unity_maya.py・tests/REGRESSION.md（R34〜R36）
+- 記録: _test/matrix/speed.md・speed_*.jsonl、_review/auto/triage_20261219_1650.md、再現の道具 `_test\review_20261219\`（Codex は実行前に読むこと）
+### 次
+- Codex: 上の本体の変更の点検（特に host_max.py の MAXScript の関数・usdkit のハッシュの覚え方・Unity の PrepackBaseAlpha）
+- 速さの残り（やるなら）: Unreal のテクスチャのまとめ読み込み（約 0.9 秒）、Maya の mayapy のときだけ並列評価（約 2.6 秒）
+
+## 2026-12-19 16:30 続き: 見つかった不具合の修正と --full 全部 PASS（Claude Code）
+- ユーザーがソフトを落としたので、Unity（_test\unity\SPU_Test_URP）・Unreal（_test\unreal\SPU_Test）・Blender・3ds Max を起動し直して再開
+- 自動点検 `review_20261219_1248.md`（4 件）: 全部本物。再現 → 修正 → 同じ手順で確認。判定 `_review\auto\triage_20261219_1248.md`
+  - unity/StockPasteUsdExport.cs（BundleSrc の ./textures/・src の画像・OriginDir）、unity/StockPasteUsdMaterials.cs（記録の dir をプロジェクトからの相対に）、tests/dcc/pc_reference.py（同じ名前のメッシュで止める）
+- **新しいテストで見つかった不具合 2 件を修正**
+  - 3ds Max の動きだけ貼る: 今の姿勢をバインドとみなして、骨が最大 4.7 m ずれた → Skin のバインド時の行列（skinUtils.GetBoneBindTM）を使う（host_max.py `_skin_bind_tms`・`apply_animation`）→ X08 0.00 mm
+  - Unity の Humanoid オン: ルートと同じ名前の子が "_2" に改名され、頂点キャッシュの付け先が見つからない → unity/StockPasteUsdAnim.cs `Renamed`・`FindPrim` → U12 PASS
+- テストの側の直し: Max の頂点キャッシュは 30 fps の間のフレームで補間により最大 1.7 mm ずれる（不具合ではない）→ 測るフレームを 4 の倍数に（pc_reference.py）。
+  Unreal の測り方（評価が止まったら前面に出し直す・ウィンドウハンドルの型）、子プロセスの出力のバッファ（PYTHONUNBUFFERED）、Unreal のメモリが 20 GB を超えたら SKIP（tests/dcc/run_regression.py）、
+  Unreal のテストが貼ったアセットを消す（unreal_rig.py・unreal_regression.py）、U12 は腕の形で動きを見る（unity_regression.cs.txt）、maya_unity_maya.py（flush）
+- 結果: `--full` 65 件中 64 PASS・1 ERROR（MUM1: 出力のバッファ → 直して MUM だけ再実行し MUM1〜3 PASS）。
+  頂点キャッシュ Blender / Maya / Max / Unity 0.000 mm、動きだけ貼る Blender 0.01・Maya 0.00・Max 0.00 mm、Unreal E05 / E06 0.08 mm
+- インストール先を更新（バックアップ `_test\backup_programdata_20261219_162442`、install.ps1 -Targets blender:5.2）。版は 4.1.1 のまま、push・Release なし
+- 次: Codex に今回の変更の点検を頼む（host_max.py・Unity の C#・tests\dcc）。UE 5.7 の精度の作業は保留のまま
+
+## 2026-12-19 13:10 自動点検 1209/1232 の判定と修正・まだテストが無かったもののテスト（Claude Code。上限で途中まで）
+- 判定: `_review\auto\triage_20261219_1240.md`（10 件とも本物、全部直して同じ再現で確認）
+  - 直したファイル: stock_paste_usd/matlang/schema.py（edited: パス全体・ch/invert/cs・strength/flip_y/depth/scale）、unity/StockPasteUsdMatLang.cs（同じ）、
+    unity/StockPasteUsdExport.cs（Rebundle/BundleSrc/DescribeForRecord、ReadOrigin の dir）、unity/StockPasteUsdMaterials.cs（RememberOrigin が dir を記録）、
+    tests/dcc/_reg.py（DONE の印・wait_thumbnails）、tests/dcc/run_regression.py（TEST_ROOT・印の確認・run_until_done・基準の検証・NaN・頂点キャッシュ・動きだけ）、
+    tests/dcc/unreal_rig.py（テスト用の判定・new_level の確認・Control Rig 必須・貼ったアセットの片付け）、tests/dcc/unreal_regression.py、tests/dcc/unity_regression.cs.txt、tests/test_matlang_json.py
+- 新しいテスト: tests/dcc/pc_reference.py・maya_anim_stock.py、B08/M06/X07/U11（頂点キャッシュ）、B09/M07/X08（動きだけ貼る）、U12（Humanoid の名前替え）
+- 結果（--full --only blender,maya,max）: B08・M06 0.000 mm、B09 0.01 mm・M07 0.00 mm で PASS
+  - **X08（Max の動きだけ貼る）FAIL: 腰が f1 から数 m ずれる＝本物の不具合**（host_max.py `apply_animation` の skeletons の部分。調査: `_test\review_20261219\max_dbg.py` / `max_dbg.txt`。
+    キーを消したあとの姿勢（f212）を「バインド」とみなす corr と、Maya のルートジョイントの扱いが怪しい）→ 次にこれを直す
+  - X07 はテストの側の誤り（Max は形の名前が pc_wave001）→ 直した、未実行
+- 次: ① host_max の動きだけ貼るを直す → X08 ② Unity（U11・U12）と Unreal（片付け込み）の --full ③ REGRESSION.md の __PC__/__ANIM__/__HUM__ を結果で埋める
+- 注意: --full を重ねると Unreal（テスト用）のメモリが 30 GB になりメモリ不足で止まった → テスト用 Unreal を再起動し、テストが貼ったアセットを消すようにした。
+  動きだけのストック 20261219_130150_0283c1（テスト用、調べ終わったら消す）が残っている
+
+## 2026-12-19 実リグの動きの回帰テスト（Claude Code、ユーザーの依頼「リグも。UE が直近で必要」）
+- Maya の実リグ（骨 280・212 フレーム）を Blender / Maya / Max / Unity / Unreal に貼り、8 本の骨 × 6 フレームのワールド位置を、
+  元のストックの USD（pxr の UsdSkel で計算）と比べるテストを足した。**全部 1 mm 以内で通過**（Unreal: Control Rig あり 0.08 mm・なし 0.08 mm、Blender 0.02 mm、Maya / Max / Unity 0.00 mm）。表は `tests/REGRESSION.md`「実リグの動き」
+- `--full` は全部で 52 件・PASS 52（約 3 分）。新しい不具合は見つからなかった
+- Unreal の注意: Sequencer の評価は Unreal が前面のときしか進まない（前の記録と同じ）。実行役が測る間だけ前面に出して、元のウィンドウに戻す
+- 新規: tests/dcc/rig_reference.py・unreal_rig.py。変更: tests/dcc/run_regression.py・blender_regression.py・maya_regression.py・max_regression.py・unity_regression.cs.txt・tests/REGRESSION.md（どれもテストだけ。本体のコードは変えていない）
+- 未: 頂点キャッシュの形の値・動きだけの貼り付け・Humanoid の名前替えは、まだテストが無い
+- 次: Codex が下の「共通言語の統一」とこのテストを点検 → UE 5.7 の精度
+
+## 2026-12-19 壊れた機能の自動テスト・共通言語 v2 の統一（Claude Code、ユーザーの依頼 11:36「最優先」）
+### 結果
+- **テスト 52 件、全部通過**（普段用 11 ファイル・約 5 秒 ／ リリース前用 `--full` 41 件・約 2 分 ＋ U09）。一覧と流し方は `tests/REGRESSION.md`
+  - 普段: `python tests/dcc/run_regression.py`（pxr があるので Blender 同梱の Python で）＝ tests/test_*.py 10 本 ＋ test_install_files.ps1
+  - リリース前: `--full` ＝ 上 ＋ Blender 画面なし 6・mayapy 4・3dsmaxbatch 5・Unity 9・Unreal 4・Maya→Unity→Maya 3。
+    Blender / Maya / Max は新しいプロセスを起動、Unity / Unreal は開いているプロジェクトのパスに `\_test\` が無ければ SKIP
+- 過去の不具合 33 件（R01〜R33）をテストに結び付けた。描画の比較や再起動が要る 10 件は「まだ自動テストが無いもの」として記録の場所を書いた
+- テストで見つかった新しい不具合: **無し**（落ちたのはテストの書き方の誤り 3 件: 画面なしの Maya で hyperShade が効かない・ai_bump2d の入力名・C# の Object のあいまいさ）。
+  効くことの確認: Unity の FindPrim の修正を外す → U01 が落ちる、書き出しの Carry を外す → U08 が落ちる（どちらも元に戻した）
+- **共通言語の統一**:
+  - 定義を `stock_paste_usd/matlang/schema_v2.json` 1 か所に（パラメータ・既定値・範囲・単位・v1 の名前・v1 の暗黙値・Unity が表現できるもの）。schema.py・units.py はそこから読む（前の表と同じになることをテスト L01）
+  - C# 版 `unity/StockPasteUsdMatLang.cs`（新規）: Upgrade / ToV1 / Carry / NativeFor / Json。JSON と同じ値（L02。ソースの照合と Unity の中の照合）
+  - **Unity の書き出しを v2 に**（StockPasteUsdExport.cs）: stockPaste:material と materials.json の materials_v2 は v2（base_metalness・geometry_normal・emission_luminance [nit]・geometry_opacity）、materials は v1 の写し（v3.x のパッケージ用）。Python の書き出しと同じ形
+  - **Unity の読み込みを v2 に**（StockPasteUsdMaterials.cs Apply・StockPasteUsdMatStock.cs）: materials_v2 を C# の ToV1 で読む。Python が書いた v1 の写しと同じになることを 49 ストック・713 マテリアルで確認（L06）
+  - **表現できない値を残す**（schema.carry / native_for と C# の同じもの）: Unity は貼ったときの共通マテリアル（origin）と貼った直後の値（built）を .mat の meta の userData に覚える（ストックから作った .mat だけ）。書き出すとき、
+    変えていなければ元の値そのまま＋元のソフトの母語層を natives に、変えていれば変えた値だけ Unity の値（edited に名前）。貼る側は natives に自分の母語層があれば native に戻す（core → schema.for_host、Unity → NativeFor）
+  - 実機の通し: Maya の aiStandardSurface（SSS 1・半径 (1,0.35,0.2)・scale 0.7・コート 0.5）→ Unity URP に貼る → 書き出す → Maya に貼る → 元の aiStandardSurface「e2eSkinSSS」と全部の値に戻った（L07）
+  - 見本 `tests/fixtures/materials/`（metal・glass・sss_skin・emission・coat・cloth）: v1⇄v2・USD・Unity を通しても欠けない（L03・L05）
+### 直したファイル（Claude Code。**Codex の点検待ち**）
+- 新規: stock_paste_usd/matlang/schema_v2.json、unity/StockPasteUsdMatLang.cs、tests/REGRESSION.md、tests/test_regression_core.py、tests/test_matlang_json.py、tests/fixtures/materials/*.json（6）、
+  tests/dcc/_reg.py・run_regression.py・blender_regression.py・maya_regression.py・max_regression.py・unreal_regression.py・unity_regression.cs.txt・maya_unity_maya.py
+- 変更: stock_paste_usd/matlang/schema.py（表を JSON から・carry / edited / native_for・for_host が native_for を通す）、stock_paste_usd/matlang/units.py（単位・基準 nits を JSON から）、
+  unity/StockPasteUsdExport.cs（Look / ReadLook / Describe / ReadOrigin、v2 の materials.json）、unity/StockPasteUsdMaterials.cs（Apply が materials_v2 を読む・RememberOrigin）、unity/StockPasteUsdMatStock.cs（materials_v2）
+- 先に（11:18 の自動レビューの判定 `_review\auto\triage_20261219_1118.md` で）直したもの: host_unreal.py（.uproject を一時ファイル経由で）、usdkit.py（コピー後にハッシュを測り直す）、unity/StockPasteUsd.cs・MatStock.cs（一覧のフォルダから貼る）、unity/StockPasteUsdNames.cs（一時フォルダを毎回新しく）、tests/test_texcache.py
+- ProgramData に 1 回入れ直した（バックアップ `_test\backup_programdata_20261219_120813`）。版は 4.1.1 のまま、`StockPasteUSD_v4.1.1.zip` は触っていない（この変更は zip に入っていない）
+### 残り・注意
+- **UE 5.7 の精度（11:35 の依頼）は未着手**（優先度の指示で後回し。測定はまだ何もしていない。手順は `_test\ue57_accuracy\ue57_accuracy.md`）
+- Python のホスト（Maya / Blender / Max / Unreal）の組み立ては今も v1 の名前で読む（`schema.for_host` の 1 か所で v2 → v1 の写し。v2 だけの値は `_v2_only`）。保存はどこも v2。
+  各ホストを MATLANG = 2 にして v2 の名前で直接読むのは未（動きは同じなので急がない）
+- 「表現できない値を残す」は Unity だけ。Python のホスト同士（例: Maya → Blender → Maya）は、Blender が自分で表現できない値を書き出しで落とす（前から）。同じ仕組み（貼ったときの origin を材質に覚える）を各ホストに入れるのが次
+- Unity の origin の画像パスはストックからの相対パス。書き出し先が同じ保存先なら有効（別の保存先に書き出すと、Unity が表現できない値の画像は見つからないことがある）
+- テスト用に Unity のテストプロジェクトに `Assets/StockPasteUSD/stocks/20261219_12*`（貼ったストックのコピー）が増えた（テスト用なので残した）
+- 次: Codex が上のファイルを点検 → UE 5.7 の精度 → Python ホストの「表現できない値を残す」
+
 ## 2026-12-19 v4.1.1: Codex の変更の点検を完了・Unity の動きの不具合を修正（Claude Code）
 - 点検の結果は `D:\StockPasteUSD\_review\triage_codex_changes_20261219.md`（11 件）。Codex の変更で壊れているものは無かった
   - **要確認（ユーザーが決める）**: 直接送受信の削除（動作は問題なし。戻すなら `_review\codex_stock_1217_fix01` から）／ Unreal → Maya で空の「Looks」ができる（前から、見た目だけ）

@@ -3483,10 +3483,10 @@ def startup():
     if cmds.menu(MENU, exists=True):
         cmds.deleteUI(MENU)
     cmds.menu(MENU, label="Stock USD", parent="MayaWindow", tearOff=True)
-    cmds.menuItem(label="選択をストック", command="import maya.mel; maya.mel.eval('stockUsdCopy')")
-    cmds.menuItem(label="最新のストックをペースト", command="import maya.mel; maya.mel.eval('stockUsdPaste')")
+    cmds.menuItem(label="Stock Selection", command="import maya.mel; maya.mel.eval('stockUsdCopy')")
+    cmds.menuItem(label="Paste Latest", command="import maya.mel; maya.mel.eval('stockUsdPaste')")
     cmds.menuItem(divider=True)
-    cmds.menuItem(label="Stock Paste USD ウィンドウ...", command="import maya.mel; maya.mel.eval('stockUsdPasteUI')")
+    cmds.menuItem(label="Library…", command="import maya.mel; maya.mel.eval('stockUsdPasteUI')")
     core.init(__import__(__name__, fromlist=["x"]))
 
 

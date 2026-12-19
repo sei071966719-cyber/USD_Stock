@@ -2,10 +2,12 @@
 """3ds Max アダプタ"""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import time
+import traceback as _traceback
 
 import pymxs
 from pymxs import runtime as rt
@@ -16,7 +18,7 @@ from .matlang import dict_std, schema as matlang
 NAME = "max"
 MATERIAL_TARGETS = ["auto", "ai_standard_surface", "PhysicalMaterial", "OpenPBR_Material", "VRayMtl"]
 # UDIM の読み込み方: single = 1 ノード（ai_image / OSL など） / multitile = タイルごとの Bitmap（ビューポートに表示される）
-UDIM_MODES = [("single", "UDIM: 1枚"), ("multitile", "UDIM: タイル別")]
+UDIM_MODES = [("single", "UDIM: Single Map"), ("multitile", "UDIM: Per Tile")]
 
 # 共通パラメータ: (値のプロパティ, マップのプロパティ)
 _PHYS = {
@@ -1064,14 +1066,18 @@ def _skin_bones(nodes):
     return out
 
 
-def _uniquify_instances(nodes):
+def _uniquify_instances(nodes, out=None, failed=None):
     """書き出すノードのうち、ほかの書き出すノードとインスタンス（オブジェクトの共有）になっているものを個別にする。
-    戻り値: [(個別にしたノード, 元のインスタンス相手)]。参照（モディファイヤが別）のものは触らない"""
-    out = []
+    out: [(個別にしたノード, 元のインスタンス相手)] に、個別にしたその場で足す（途中で止まっても、戻すべきものが残る）。
+    failed: 個別にできなかったノードの名前を足す。参照（モディファイヤが別）のものは触らない"""
+    out = [] if out is None else out
+    failed = [] if failed is None else failed
     try:
         get = rt.execute("fn _spGetInst n = (local a = #(); InstanceMgr.GetInstances n &a; a)")
         uniq = rt.execute("fn _spUnique n = (InstanceMgr.MakeObjectsUnique #(n) #individual)")
-    except Exception:
+    except Exception as e:
+        core.log("インスタンスを調べられません: %s" % e)
+        failed.append("（インスタンスを調べられない）")
         return out
     in_list = set(rt.getHandleByAnim(n) for n in nodes)
     done = set()
@@ -1081,7 +1087,10 @@ def _uniquify_instances(nodes):
             continue
         try:
             insts = list(get(n))
-        except Exception:
+        except Exception as e:
+            # 調べられないものも、ストックの警告に出す（2026-12-19 自動レビュー 2153 No.3: 黙って飛ばしていた）
+            core.log("インスタンスを調べられません %s: %s" % (n.name, e))
+            failed.append("%s（インスタンスを調べられない）" % n.name)
             continue
         if len(insts) < 2:
             continue
@@ -1100,8 +1109,9 @@ def _uniquify_instances(nodes):
                     continue
                 uniq(x)
                 out.append((x, keeper))
-            except Exception:
-                pass
+            except Exception as e:
+                core.log("インスタンスを個別にできません %s: %s" % (x.name, e))
+                failed.append(str(x.name))
         done.update(rt.getHandleByAnim(x) for x in insts)
     if out:
         core.log("インスタンスを書き出し用に一時的に個別にしました: %d 個（書き出し後に戻します）" % len(out))
@@ -1109,16 +1119,26 @@ def _uniquify_instances(nodes):
 
 
 def _restore_instances(pairs):
-    bad = 0
+    """個別にしたノードをインスタンスに戻す。戻せなかったノードの名前の一覧を返す（シーンの中で個別のまま残る）"""
+    bad = []
     for x, keeper in pairs:
         try:
             m = x.material
             rt.instanceReplace(x, keeper)
             x.material = m
-        except Exception:
-            bad += 1
-    if bad:
-        core.log("インスタンスに戻せなかったノードがあります: %d 個" % bad)
+        except Exception as e:
+            try:
+                nm = str(x.name)
+            except Exception:
+                nm = "?"
+            core.log("インスタンスに戻せません %s: %s" % (nm, e))
+            bad.append(nm)
+    return bad
+
+
+def _names_short(names, n=6):
+    names = list(names)
+    return ", ".join(names[:n]) + (" ほか %d 個" % (len(names) - n) if len(names) > n else "")
 
 
 # --------------------------------------------------------------------------------------
@@ -1901,13 +1921,28 @@ def export_usd(path, o):
         rt.getHandleByAnim(n) in set(rt.getHandleByAnim(x) for x in cams + locs) or rt.superClassOf(n) == rt.Helper
         for n in nodes)
     if not only_track:
-        with pymxs.undo(False):             # 一時的な変更なので、元に戻す（Ctrl+Z）の履歴に残さない
-            restore = _uniquify_instances(nodes)
+        # 一時的な変更なので、元に戻す（Ctrl+Z）の履歴に残さない。個別にしたものは、その場で restore に記録する
+        # （途中で止まっても必ず戻す。pymxs.undo は中の例外を握りつぶすので _undo_raise で外に出す）
+        restore, failed, exported = [], [], False
         try:
+            with _undo_raise(None, on=False, what="インスタンスを個別にする途中で止まりました"):
+                _uniquify_instances(nodes, restore, failed)
             ok = rt.USDExporter.ExportFile(path, exportOptions=eo, contentSource=rt.name("nodeList"), nodeList=nodes)
+            exported = bool(ok)
         finally:
-            with pymxs.undo(False):
-                _restore_instances(restore)
+            with _undo_raise(None, on=False, what="インスタンスに戻す途中で止まりました"):
+                bad = _restore_instances(restore)
+            if bad:
+                msg = ("インスタンスに戻せなかったノードがあります（シーンの中で個別のままです。必要なら手でインスタンスに戻してください）: %s"
+                       % _names_short(bad))
+                if exported:
+                    o.setdefault("warnings", []).append(msg)
+                else:
+                    core.notify(msg, error=True)     # ストックが失敗するときも、シーンが変わったことは知らせる
+        if failed:
+            o.setdefault("warnings", []).append(
+                "インスタンスを個別にできなかったノードがあります（ノード名・マテリアルの割り当てが失われることがあります）: %s"
+                % _names_short(failed))
         if not ok:
             raise RuntimeError("USDExporter.ExportFile が失敗しました")
     if cams or locs:
@@ -2583,11 +2618,30 @@ def assign_materials(plan, mats, stock):
         pref = "VRayMtl" if _vray_active() else "PhysicalMaterial"
     if core.opt("material_target") not in TABLES and any((cm or {}).get("render_target") for cm in (mats or {}).values()):
         pref = None         # 書き出し先が選ばれたストック（Painter）は、その選択で組む（_target_for）
-    with pymxs.undo(True, "StockPasteUSD assign"):
+    # 1 つ失敗しても残りは割り当て、失敗したものは最後に一覧で知らせる（前は pymxs.undo が例外を握りつぶし、
+    # 失敗したところで残りも割り当てられず、知らせも無かった。2026-12-19 X10 で再現）
+    failed, bad_keys = [], {}
+
+    def what(t, key):
+        if t is None:
+            return str((mats.get(key) or {}).get("name") or key)
+        node, idx = t["key"]
+        return "%s%s" % (t.get("object") or node.name, "" if idx is None else "[%d]" % (idx + 1))
+
+    with _undo_raise("StockPasteUSD assign", what="マテリアルを割り当てる途中で止まりました"):
         for t, key in plan:
             cm = mats[key]
+            if key in bad_keys:
+                failed.append("%s（%s）" % (what(t, key), bad_keys[key]))
+                continue
             if key not in built:
-                m = b.build(cm, _target_for(cm, pref))
+                try:
+                    m = b.build(cm, _target_for(cm, pref))
+                except Exception as e:
+                    core.log("マテリアルを組み立てられません %s: %s" % (cm.get("name") or key, _traceback.format_exc()))
+                    bad_keys[key] = "「%s」を組み立てられない: %s" % (cm.get("name") or key, e)
+                    failed.append("%s（%s）" % (what(t, key), bad_keys[key]))
+                    continue
                 built[key] = m
                 done.append(str(m.name))
                 if t is None:
@@ -2600,16 +2654,24 @@ def assign_materials(plan, mats, stock):
             if t is None:
                 continue
             node, idx = t["key"]
-            if idx is None:
-                node.material = built[key]
-            else:
-                node.material.materialList[idx] = built[key]
+            try:
+                if idx is None:
+                    node.material = built[key]
+                else:
+                    node.material.materialList[idx] = built[key]
+            except Exception as e:
+                core.log("マテリアルを割り当てられません %s: %s" % (what(t, key), e))
+                failed.append("%s（割り当てられない: %s）" % (what(t, key), e))
+                continue
             if str(node.name) not in done:
                 done.append(str(node.name))
     try:
         rt.redrawViews()
     except Exception:
         pass
+    if failed:
+        core.notify("マテリアルを割り当てられなかったものがあります（%d 個。ほかは割り当てました）: %s"
+                    % (len(failed), _names_short(failed, 8)), error=True)
     return done
 
 
@@ -3135,6 +3197,264 @@ def _m3(m):
     return rt.Matrix3(rt.Point3(*m[0][:3]), rt.Point3(*m[1][:3]), rt.Point3(*m[2][:3]), rt.Point3(*m[3][:3]))
 
 
+# 選んだメッシュを先に、そのあとシーンの残りの Skin を見て、ボーンごとのバインド時の行列（今のメッシュの位置に合わせたもの）を返す。
+# 計算は全部 MAXScript の中で行い、Python へは「ハンドル・行列」の組だけを返す（pymxs で MAXScript の値を何度も行き来させると、
+# 3dsmaxbatch で同じプロセスの 2 回目の貼り付けに「Error multiplying MAXScript values」になった。2026-12-19 点検 1606 で再現）
+_SKIN_BIND_MXS = r"""
+fn _spuSkinBindTMs first = (
+    local out = #()
+    local bad = #()
+    local seen = #()
+    local todo = for n in first collect n
+    for o in objects where (findItem todo o) == 0 do append todo o
+    for n in todo where isValidNode n do (
+        local skins = for m in n.modifiers where classOf m == Skin collect m
+        if skins.count > 0 do (
+            local mb = try (skinUtils.GetMeshBindTM n) catch (undefined)
+            local moved = if classOf mb == Matrix3 then (inverse mb) * n.transform else undefined
+            for m in skins do (
+                local nb = try (skinOps.GetNumberBones m) catch (-1)
+                if nb < 0 do append bad #(0, n.name, "skinOps.GetNumberBones")
+                for i in 1 to nb do (
+                    local b = try (skinOps.GetBoneNode m i) catch (undefined)
+                    if b == undefined then append bad #(0, n.name, "skinOps.GetBoneNode " + (i as string)) else (
+                        local h = getHandleByAnim b
+                        if (findItem seen h) == 0 do (
+                            local tm = try (skinUtils.GetBoneBindTM n b) catch (undefined)
+                            if classOf tm == Matrix3 and moved != undefined then (
+                                append seen h
+                                append out #(h, tm * moved)
+                            ) else (
+                                append bad #(h, n.name, if moved == undefined then "skinUtils.GetMeshBindTM" else "skinUtils.GetBoneBindTM")
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    #(out, bad)
+)
+"""
+
+
+def _skin_bind_tms(nodes, bones):
+    """Skin 修飾子が覚えているボーンのバインド時の行列を、今のメッシュの位置に合わせたもの {ボーンのハンドル: Matrix3}。
+    バインド時のボーン（GetBoneBindTM）× バインド時のメッシュの逆（GetMeshBindTM）× 今のメッシュ:
+    バインドのあとでキャラ全体（親）を動かしても、メッシュと一緒に動いた位置になる（自動点検 1606 No.2: 親を 1 m 動かすと骨が 1 m ずれた）。
+    Skin はシーン全体から探す（骨だけ選んだとき、選んでいないメッシュの Skin も使う。1606 No.3）。選んだメッシュの Skin を優先する。
+    Skin に使われているのにバインド時の行列を読めないボーンがあれば、キーを書く前にエラーにする（前は今の姿勢で黙って代わりにし、
+    途中の姿勢のキャラで何 m もずれた。Codex 通し点検 1219 No.3）。Skin に使われていないボーンは {} に入らない（呼び出し側が今の姿勢を使う）"""
+    want = set(int(rt.getHandleByAnim(b)) for b in bones)
+    fn = rt.execute(_SKIN_BIND_MXS)
+    res = fn(list(nodes))
+    out = {}
+    for pair in res[0]:
+        h = int(pair[0])
+        if h in want:
+            out[h] = pair[1]
+    bad = []
+    picked = set(str(n.name) for n in nodes)
+    unread = []          # 選んでいないメッシュで、どのボーンを使うか読めなかった Skin
+    for h, mesh, api in ((int(x[0]), str(x[1]), str(x[2])) for x in res[1]):
+        if h == 0 and mesh not in picked:
+            unread.append("%s の %s" % (mesh, api))
+            continue
+        if h == 0 or (h in want and h not in out):
+            bn = rt.getAnimByHandle(h) if h else None
+            bad.append("%s（%s の %s）" % (bn.name if bn is not None else "?", mesh, api))
+    if unread:
+        # 読めなかった Skin が、行列の取れなかったボーンを使っているかは分からない。全部のボーンの行列が取れていれば無関係として続け、
+        # 取れていないボーンがあれば今の姿勢で代わりにせず止める（2026-12-19 自動レビュー 2153 No.2）
+        rest = sorted(h for h in want if h not in out)
+        if rest:
+            names = [getattr(rt.getAnimByHandle(h), "name", "?") for h in rest]
+            bad.append("%s（Skin を読めないメッシュ: %s）" % (_names_short(names), _names_short(unread)))
+        else:
+            core.log("Skin を読めません（選んでいないメッシュ。選んだボーンの行列は全部ほかの Skin から取れたので続けます）: %s"
+                     % _names_short(unread))
+    if bad:
+        raise RuntimeError("Skin のバインド時の姿勢を読めないボーンがあります（今の姿勢で代わりにすると位置がずれるので、貼りません）: %s"
+                           % _names_short(sorted(set(bad))))
+    return out
+
+
+# 動きの貼り付け: 1 フレーム分のボーンの行列を MAXScript の中で組んで書く（apply_animation が使う）。
+# _spuSkelCtx = #(ノード, 補正 corr, 親の番号（1 から・0 = 無し）, 書く順（親が先）, 基準のノード)
+_SKEL_FRAME_MXS = r"""
+global _spuSkelCtx
+fn _spuSkelSet nodes corr par order refNode = (
+    _spuSkelCtx = #(nodes, corr, par, order, refNode)
+    ok
+)
+fn _spuSkelFrame flat f = (
+    local nodes = _spuSkelCtx[1], corr = _spuSkelCtx[2], par = _spuSkelCtx[3], order = _spuSkelCtx[4], refNode = _spuSkelCtx[5]
+    local n = par.count
+    local R = if refNode != undefined then (at time f refNode.transform) else (matrix3 1)
+    local A = #()
+    if n > 0 do A[n] = undefined
+    for i = 1 to n do (
+        local o = (i - 1) * 12
+        local L = matrix3 [flat[o+1], flat[o+2], flat[o+3]] [flat[o+4], flat[o+5], flat[o+6]] [flat[o+7], flat[o+8], flat[o+9]] [flat[o+10], flat[o+11], flat[o+12]]
+        local p = par[i]
+        A[i] = if p > 0 then L * A[p] else L
+    )
+    with animate on (
+        at time f (
+            for i in order do nodes[i].transform = corr[i] * A[i] * R
+        )
+    )
+    ok
+)
+"""
+def _skel_frame_fns():
+    rt.execute(_SKEL_FRAME_MXS)          # 毎回定義し直す（ほかのスクリプトが同じ名前を使っても、ここでは自分の関数を使う）
+    return rt.execute("_spuSkelSet"), rt.execute("_spuSkelFrame")
+
+
+@contextlib.contextmanager
+def _undo_raise(name, on=True, what="動きを付ける途中で止まりました"):
+    """pymxs.undo は中で出た例外を握りつぶす（3ds Max 2026 で実測。動きの貼り付けが途中で止まっても「ボーン 0」と出るだけだった）。
+    元に戻す（Ctrl+Z）の記録は pymxs.undo のまま（on=False は記録しない）、例外は外へ出す"""
+    box = []
+    with (pymxs.undo(True, name) if on else pymxs.undo(False)):
+        try:
+            yield
+        except Exception as e:
+            box.append((e, _traceback.format_exc()))
+    if box:
+        core.log("%s:\n%s" % (what, box[0][1]))
+        raise box[0][0]
+
+
+# 「動きだけ貼る」が途中で止まったときの戻し（ユーザー指示 2026-12-20）。
+# 1) 貼る前に、触るかもしれないもの（選んだノードの transform のコントローラー・Morpher のチャンネル）の写しと「指紋」を取る
+# 2) 止まったら theHold.Cancel（3ds Max の元に戻す）→ 指紋が貼る前と違うものだけ、写したコントローラー・値で戻す
+#    （theHold が記録しない状況でも戻るように。コントローラーを入れ替えるとインスタンスの共有が切れるので、Cancel で戻ったものには触らない）
+_ANIM_SIG_MXS = r"""
+fn _spuLeafVals c out = (
+    if c != undefined do (
+        local v = try (c.value) catch (undefined)
+        if v != undefined and (findItem #(Float, Integer, Point3, Quat, Point4) (classOf v)) > 0 do append out #(c, v)
+        for i = 1 to c.numSubs do (
+            local s = c[i]
+            if s != undefined and s.controller != undefined do _spuLeafVals s.controller out
+        )
+    )
+    out
+)
+fn _spuAnimSave o = _spuLeafVals o.controller #()
+fn _spuAnimClear o saved = (
+    -- 書いたキーを消し、コントローラーの値（親から順）を貼る前の値に。ノードの transform のコントローラーごと入れ替えると
+    -- 凍結した変換などで 4.1 単位ずれ、末端だけ入れ替えても回転がずれた（X13 で実測）。値を入れ直すと単精度の丸め（1e-6 以下）は残る
+    for p in saved do (try (deleteKeys p[1] #allKeys) catch ())
+    with animate off (at time 0 (for p in saved do (try (if p[1].value != p[2] do p[1].value = p[2]) catch ())))
+    ok
+)
+fn _spuAnimSig nodes frames = (
+    local ss = stringStream ""
+    for o in nodes do (
+        if isValidNode o then (
+            local nk = 0
+            for c in #(o.pos.controller, o.rotation.controller, o.scale.controller) where c != undefined do nk += (try (numKeys c) catch (0))
+            format "%|" nk to:ss
+            for f in frames do (at time f (local m = o.transform; format "%,%,%,%;" m.row1 m.row2 m.row3 m.row4 to:ss))
+        ) else format "x" to:ss
+        format "\n" to:ss
+    )
+    ss as string
+)
+"""
+
+
+def _morph_channels(nodes):
+    out = []
+    for node in nodes:
+        for mod in node.modifiers:
+            if str(rt.classOf(mod)) == "Morpher":
+                for ci in range(1, 101):
+                    try:
+                        if not rt.WM3_MC_HasData(mod, ci):
+                            continue
+                        sa = rt.getSubAnim(mod, ci)
+                        out.append((mod, ci, sa, sa.controller, float(rt.WM3_MC_GetValue(mod, ci))))
+                    except Exception:
+                        break
+    return out
+
+
+class _AnimRollback(object):
+    def __init__(self, nodes, frames):
+        self.nodes = list(nodes)
+        fr = sorted(set([0.0] + [float(f) for f in frames]))
+        self.frames = fr if len(fr) <= 12 else [fr[int(i * (len(fr) - 1) / 11.0)] for i in range(12)]
+        rt.execute(_ANIM_SIG_MXS)
+        self.sig = rt.execute("_spuAnimSig")
+        self.clear = rt.execute("_spuAnimClear")
+        self.before = str(self.sig(self.nodes, self.frames)).split("\n")
+        self.ctrls = [(n, rt.copy(n.controller)) for n in self.nodes]
+        save = rt.execute("_spuAnimSave")
+        # キーの無かったノードは、コントローラーの値をこの値に戻す（キーのあったノードは写したコントローラーで戻すので取らない）
+        self.tms = [save(n) if b.split("|")[0] == "0" else None for n, b in zip(self.nodes, self.before)]
+        self.depth = []
+        for n in self.nodes:
+            d, p = 0, n.parent
+            while p is not None and d < 1000:
+                d, p = d + 1, p.parent
+            self.depth.append(d)
+        self.morph = [(mod, ci, sa, (rt.copy(c) if c is not None else None), v) for mod, ci, sa, c, v in _morph_channels(self.nodes)]
+        self.morph_sig = [self._morph_sig(m) for m in self.morph]
+
+    @staticmethod
+    def _morph_sig(m):
+        mod, ci, sa = m[0], m[1], m[2]
+        c = sa.controller
+        try:
+            nk = int(rt.numKeys(c)) if c is not None else 0
+        except Exception:
+            nk = -1
+        return (nk, round(float(rt.WM3_MC_GetValue(mod, ci)), 6))
+
+    def restore(self):
+        """止まったあとに呼ぶ。戻せなかったものの名前のリスト（空なら全部戻った）"""
+        after = str(self.sig(self.nodes, self.frames)).split("\n")
+        fixed, left = 0, []
+        # 親から順に。キーの無かったノード: 書いたキーを消して貼る前の姿勢に（コントローラーを入れ替えると、凍結した変換などで
+        # 姿勢が戻らなかった。X13 で実測 4.1 単位）。キーのあったノード: 写したコントローラーに入れ替える
+        for i in sorted(range(len(self.ctrls)), key=lambda k: self.depth[k]):
+            n, saved = self.ctrls[i]
+            if i < len(after) and after[i] == self.before[i]:
+                continue
+            try:
+                if self.before[i].split("|")[0] == "0":
+                    # pymxs の n.pos は値（Point3）なので、コントローラーは MAXScript で扱う
+                    self.clear(n, self.tms[i])
+                else:
+                    n.controller = rt.copy(saved)
+                fixed += 1
+            except Exception as e:
+                left.append("%s（%s）" % (n.name, e))
+        for k, m in enumerate(self.morph):
+            if self._morph_sig(m) == self.morph_sig[k]:
+                continue
+            mod, ci, sa, saved, v = m
+            try:
+                if saved is not None:
+                    sa.controller = rt.copy(saved)
+                else:
+                    rt.deleteKeys(sa.controller, rt.Name("allKeys"))
+                    rt.WM3_MC_SetValue(mod, ci, v)
+                fixed += 1
+            except Exception as e:
+                left.append("Morpher %d（%s）" % (ci, e))
+        again = str(self.sig(self.nodes, self.frames)).split("\n")
+        left += [self.nodes[i].name for i in range(len(self.nodes)) if i < len(again) and again[i] != self.before[i]
+                 and not any(x.startswith(str(self.nodes[i].name) + "（") for x in left)]
+        if fixed:
+            core.log("動きだけ貼る: 元に戻す（Cancel）で戻らなかった %d 個を、貼る前の写しで戻しました" % fixed)
+        return left
+
+
 def apply_animation(data, o):
     sel, nodes = _selected_nodes()
     by_name = {}
@@ -3147,7 +3467,55 @@ def apply_animation(data, o):
     rep = {"joints": 0, "shapes": 0, "xforms": 0, "missing": []}
     tops = [n for n in sel if n.parent is None or n.parent not in sel]
     _BEFORE_ANIM[0] = True
-    with pymxs.undo(True, "Stock Paste USD: 動き"):
+    rb = _AnimRollback(nodes, frames)
+    try:
+        rep = _apply_animation_body(data, nodes, by_name, frames, rep, tops)
+    except Exception as e:
+        # 途中で止まった: 貼る前の状態に戻してから知らせる（書きかけのキーを残さない）
+        try:
+            left = rb.restore()
+        except Exception as e2:
+            left = ["（戻す処理が止まりました: %s）" % e2]
+        rt.redrawViews()
+        if left:
+            raise RuntimeError("動きを付ける途中で止まりました。貼る前に戻せなかったものがあります: %s（元: %s）"
+                               % (_names_short(left), e))
+        raise RuntimeError("動きを付ける途中で止まったので、貼る前の状態に戻しました（元: %s）" % e)
+    rt.redrawViews()
+    return rep
+
+
+def _apply_animation_body(data, nodes, by_name, frames, rep, tops):
+    """apply_animation の書き込み（失敗したら例外。戻すのは呼び出し側）。theHold で囲み、失敗なら Cancel（元に戻す）"""
+    hold = False
+    try:
+        # ほかの hold が開いたまま（3dsmaxbatch の読み込みの後など）だと、Cancel が貼る前の操作（名前の付け直しなど）まで戻してしまった
+        # （X13 で実測: ノードの名前が変わった）。開いていないときだけ使い、開いているときは写しで戻す
+        if not rt.theHold.Holding():
+            rt.theHold.Begin()
+            hold = True
+        else:
+            core.log("動きだけ貼る: ほかの元に戻すの記録が開いているので、止まったときは貼る前の写しで戻します")
+    except Exception:
+        pass
+    ok = False
+    try:
+        _apply_animation_write(data, nodes, by_name, frames, rep, tops)
+        ok = True
+    finally:
+        if hold:
+            try:
+                if ok:
+                    rt.theHold.Accept("Stock Paste USD: 動き")
+                else:
+                    rt.theHold.Cancel()
+            except Exception as e:
+                core.log("theHold を閉じられません: %s" % e)
+    return rep
+
+
+def _apply_animation_write(data, nodes, by_name, frames, rep, tops):
+    if True:
         # オブジェクトの動き（キャラ全体の移動など）
         for X in data.get("xforms", []):
             node = by_name.get(X["name"]) or by_name.get(usdkit.nkey(X["name"]))
@@ -3176,18 +3544,23 @@ def apply_animation(data, o):
             R0 = ref.transform if ref is not None else rt.Matrix3(1)
             R0i = rt.inverse(R0)
             bind = [_m3(m) for m in S["bind"]] if len(S["bind"]) == n else None
-            corr = {i: (found[i].transform * R0i * rt.inverse(bind[i])) if bind else rt.Matrix3(1) for i in found}
-            for k, f in enumerate(frames):
-                with pymxs.attime(f):
-                    R = ref.transform if ref is not None else rt.Matrix3(1)
-                A = [None] * n
-                for i in range(n):
-                    L = _m3(S["local"][k][i])
-                    p = S["parents"][i]
-                    A[i] = (L * A[p]) if p >= 0 else L
-                with pymxs.animate(True), pymxs.attime(f):
-                    for i in sorted(found):              # 親が先
-                        found[i].transform = corr[i] * A[i] * R
+            # ボーンの向きの違い（Max で作ったボーンと USD のジョイント）の補正。ボーンのバインド時の姿勢は Skin が覚えているので
+            # それを使う（今の姿勢をバインドとみなすと、動きの付いたキャラ・途中の姿勢のキャラで何 m もずれた。2026-12-19 X08 で再現）。
+            # Skin に使われていないボーンだけ今の姿勢を使う
+            skin_bind = _skin_bind_tms(nodes, list(found.values()))
+            corr = {i: ((skin_bind.get(int(rt.getHandleByAnim(found[i]))) or found[i].transform) * R0i * rt.inverse(bind[i]))
+                    if bind else rt.Matrix3(1) for i in found}
+            # フレームごとの計算と書き込みは MAXScript の中で行う（中身は前と同じ: A = ローカル × 親の A、骨 = corr × A × 基準）。
+            # Python から骨 1 本ずつ書くと、284 本 × 120 フレームで 8 秒かかった（pymxs の行き来。2026-12-19 実測）
+            set_ctx, do_frame = _skel_frame_fns()
+            set_ctx([found.get(i) for i in range(n)], [corr.get(i) for i in range(n)],
+                    [(p + 1) if p >= 0 else 0 for p in S["parents"]], [i + 1 for i in sorted(found)], ref)   # 親が先
+            try:
+                for k, f in enumerate(frames):
+                    Lk = S["local"][k]
+                    do_frame([float(v) for i in range(n) for r in Lk[i][:4] for v in r[:3]], float(f))
+            finally:
+                set_ctx([], [], [], [], None)     # 途中で止まっても、MAXScript のグローバルにノードを残さない（Codex 通し点検 1219 No.7）
             rep["joints"] += len(found)
             if S.get("shapes") and S.get("weights"):
                 chans = {}

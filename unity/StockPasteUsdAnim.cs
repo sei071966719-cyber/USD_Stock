@@ -200,12 +200,17 @@ namespace StockPasteUsd
             var root = go.transform;
             var rootInvAtPaste = root.worldToLocalMatrix;
             // ルートのオブジェクトに当たるプリム（既定のプリムの子と go の子の名前がそろっていれば既定のプリム）
+            // Humanoid.MakeNamesUnique が改名した名前か（"<名前>_Skeleton"・重なった名前の "<名前>_2"）。
+            // ルートと同じ名前の子も "_2" になる（2026-12-19 U12 で再現: /final_blender/pc_wave/pc_wave が見つからない）
+            bool Renamed(string have, string want) =>
+                have == want + "_Skeleton" || System.Text.RegularExpressions.Regex.IsMatch(have, "^" + System.Text.RegularExpressions.Regex.Escape(want) + "_[0-9]+$");
             var defPrim = stage.GetDefaultPrim();
             pxr.UsdPrim rootPrim = stage.GetPseudoRoot();
             if (defPrim != null && defPrim.IsValid())
             {
                 var kids = new HashSet<string>(); foreach (pxr.UsdPrim c in defPrim.GetChildren()) kids.Add(UsdNames.Decode((string)c.GetName()));
-                int hit = 0; foreach (Transform c in root) if (kids.Contains(c.name)) hit++;
+                // 直下の子が全部改名されていても既定のプリムとみなす（自動点検 1625 No.1: A → A_2・B → B_Skeleton で /A/A が見つからなかった）
+                int hit = 0; foreach (Transform c in root) if (kids.Contains(c.name) || kids.Any(k => Renamed(c.name, k))) hit++;
                 if (hit > 0) rootPrim = defPrim;
             }
             Transform FindPrim(pxr.UsdPrim p)
@@ -221,7 +226,7 @@ namespace StockPasteUsd
                     && chain[0] == UsdNames.Decode((string)defPrim.GetName()))
                 {
                     bool asChild = false;
-                    foreach (Transform c in root) if (c.name == chain[0] || c.name.Replace(':', '_') == chain[0]) { asChild = true; break; }
+                    foreach (Transform c in root) if (c.name == chain[0] || c.name.Replace(':', '_') == chain[0] || Renamed(c.name, chain[0])) { asChild = true; break; }
                     if (!asChild) chain.RemoveAt(0);
                 }
                 var t = root;
@@ -233,7 +238,7 @@ namespace StockPasteUsd
                     // 重なった名前 → "<名前>_2" など）。完全に一致するものが無いときだけ
                     if (nx == null)
                         foreach (Transform c in t)
-                            if (c.name == n + "_Skeleton" || System.Text.RegularExpressions.Regex.IsMatch(c.name, "^" + System.Text.RegularExpressions.Regex.Escape(n) + "_[0-9]+$")) { nx = c; break; }
+                            if (Renamed(c.name, n)) { nx = c; break; }
                     if (nx == null) return null;
                     t = nx;
                 }

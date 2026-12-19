@@ -290,9 +290,43 @@ namespace StockPasteUsd
         // 先に使うテクスチャと設定（sRGB / リニア / ノーマルマップ）を集め、設定済みの状態で 1 回だけ、まとめて読み込む
         internal static readonly Dictionary<string, (bool srgb, bool normal)> Want = new Dictionary<string, (bool, bool)>();
 
+        /// <summary>貼り付けで画像をプロジェクトに入れる前（AssetDatabase.Refresh の前）に、各画像の使い方（sRGB / リニア / ノーマル）を決めておく。
+        /// 決めずに Refresh すると既定の設定で 1 回読み込み、マテリアルを組むときに設定を変えてもう 1 回読み込む（実リグ 22 枚・549 MB で
+        /// 初めての貼り付けが 13.5 秒 → 決めておくと 6 秒。2026-12-19 実測）</summary>
+        internal static void PrepareTextureRoles(string stockAssetDir)
+        {
+            Want.Clear();
+            var mats = LoadMatsForTextures(stockAssetDir);
+            if (mats != null) CollectWant(mats, stockAssetDir);
+        }
+
+        // Apply と同じ手順で materials.json を読み、テクスチャの場所を決めたもの（Want を集めるためだけ。マテリアルは作らない）
+        static Dictionary<string, object> LoadMatsForTextures(string stockAssetDir)
+        {
+            var jsonPath = Path.Combine(stockAssetDir, "materials.json");
+            if (!File.Exists(jsonPath)) return null;
+            var root0 = ParseJson(File.ReadAllText(jsonPath));
+            var v2 = D(root0, "materials_v2");
+            var src0 = v2 != null && v2.Count > 0 ? v2 : D(root0, "materials");
+            if (src0 == null || src0.Count == 0) return null;
+            var mats = new Dictionary<string, object>();
+            foreach (var kv in src0)
+                if (kv.Value is Dictionary<string, object> d) mats[kv.Key] = MatLang.ToV1(MatLang.NativeFor(MatLang.Upgrade(d), "unity"));
+            FallbackToSource(mats, stockAssetDir);
+            DropMissingTextures(mats, stockAssetDir);
+            ApproximateSubsurface(mats);
+            return mats;
+        }
+
         static void PrefetchTextures(Dictionary<string, object> mats, string stockAssetDir)
         {
             Want.Clear();
+            CollectWant(mats, stockAssetDir);
+            ImportWanted();
+        }
+
+        static void CollectWant(Dictionary<string, object> mats, string stockAssetDir)
+        {
             foreach (var mv in mats.Values)
             {
                 if (!(mv is Dictionary<string, object> cm)) continue;
@@ -323,6 +357,10 @@ namespace StockPasteUsd
                         if (ap != null && !Want.ContainsKey(ap)) Want[ap] = (srgb, normal);
                 }
             }
+        }
+
+        static void ImportWanted()
+        {
             if (Want.Count == 0) return;
             AssetDatabase.StartAssetEditing();
             try
@@ -467,10 +505,104 @@ namespace StockPasteUsd
 
         static Texture2D PackBaseAlpha(string outPath, string basePath, Color baseGamma, string opaPath, Tex opaT, float opaVal)
         {
+            // 先にまとめて作ってあれば（PrepackBaseAlpha）、それを使う。同じ入力で作ったものだけ
+            bool pre = Prepacked.TryGetValue(outPath, out var sig);
+            Prepacked.Remove(outPath);
+            if (pre && basePath != null && sig == PackSig(basePath, opaPath, opaT, opaVal))
+            {
+                var done = AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+                if (done != null) return done;
+            }
+            var outPx = ComposeBaseAlpha(basePath, baseGamma, opaPath, opaT, opaVal, out int w, out int h);
+            if (outPx == null) return null;
+            var t = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+            t.SetPixels32(outPx); t.Apply();
+            File.WriteAllBytes(outPath, t.EncodeToPNG());
+            UnityEngine.Object.DestroyImmediate(t);
+            Want[outPath] = (true, false);
+            AssetDatabase.ImportAsset(outPath, ImportAssetOptions.ForceSynchronousImport);
+            FixBaseAlphaImporter(outPath);
+            return AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+        }
+
+        static void FixBaseAlphaImporter(string outPath)
+        {
+            if (AssetImporter.GetAtPath(outPath) is TextureImporter ti &&
+                (ti.alphaSource != TextureImporterAlphaSource.FromInput || !ti.sRGBTexture || ti.textureType != TextureImporterType.Default))
+            {
+                ti.textureType = TextureImporterType.Default; ti.sRGBTexture = true;
+                ti.alphaSource = TextureImporterAlphaSource.FromInput; ti.wrapMode = TextureWrapMode.Repeat;
+                ti.SaveAndReimport();
+            }
+        }
+
+        // ---------------- ベースカラー + オパシティの画像を先にまとめて作る ----------------
+        // 1 枚ずつ作ると PNG の書き出し（2K で 0.3 秒）が順番に並ぶ。先に全部の画素を用意し、PNG の書き出しを並列にして、
+        // 読み込みもまとめる（実リグ 4 枚で 2026-12-19 実測）。中身は 1 枚ずつ作るときと同じ（EncodeArrayToPNG と EncodeToPNG は同じバイト列）
+        static readonly Dictionary<string, string> Prepacked = new Dictionary<string, string>();   // 作った画像 → 入力の印
+        static readonly HashSet<string> PrepackedNew = new HashSet<string>();                    // このとき新しく作ったファイル
+
+        static string PackSig(string basePath, string opaPath, Tex opaT, float opaVal) =>
+            basePath + "|" + opaPath + "|" + (opaT?.ch ?? "") + "|" + (opaT != null && opaT.invert) + "|" +
+            opaVal.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+
+        static void PrepackBaseAlpha(Dictionary<string, object> mats, string dir, string outDir)
+        {
+            Prepacked.Clear(); PrepackedNew.Clear();
+            var jobs = new List<(string path, string sig, Color32[] px, int w, int h)>();
+            foreach (var mv in mats.Values)
+            {
+                if (!(mv is Dictionary<string, object> cm)) continue;
+                var opa = D(cm, "opacity"); var opT = opa != null ? TexOf(opa) : null;
+                var bc = D(cm, "base_color"); var bcT = bc != null ? TexOf(bc) : null;
+                if (opT == null || bcT == null || opT.file.Contains("<UDIM>") || bcT.file.Contains("<UDIM>")) continue;
+                float ov = opa.TryGetValue("value", out var o) ? Num(o, 1) : 1;
+                var basePath = Resolve(dir, bcT.file, null); var opaPath = Resolve(dir, opT.file, null);
+                if (basePath == null || opaPath == null) continue;
+                var path = outDir + "/" + FileName(cm, null) + "_BaseAlpha.png";
+                if (jobs.Any(j => j.path == path)) continue;
+                var px = ComposeBaseAlpha(basePath, Color.white, opaPath, opT, ov, out int w, out int h);
+                if (px != null) jobs.Add((path, PackSig(basePath, opaPath, opT, ov), px, w, h));
+            }
+            if (jobs.Count < 2) return;               // 1 枚なら並列にしても変わらない（いつもの作り方）
+            var enc = jobs.Select(j => System.Threading.Tasks.Task.Run(() =>
+            {
+                var raw = new byte[j.px.Length * 4];
+                for (int i = 0, k = 0; i < j.px.Length; i++) { var c = j.px[i]; raw[k++] = c.r; raw[k++] = c.g; raw[k++] = c.b; raw[k++] = c.a; }
+                return ImageConversion.EncodeArrayToPNG(raw, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, (uint)j.w, (uint)j.h);
+            })).ToArray();
+            System.Threading.Tasks.Task.WaitAll(enc);
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                for (int i = 0; i < jobs.Count; i++)
+                {
+                    if (!File.Exists(jobs[i].path)) PrepackedNew.Add(jobs[i].path);
+                    File.WriteAllBytes(jobs[i].path, enc[i].Result);
+                    Want[jobs[i].path] = (true, false);
+                    AssetDatabase.ImportAsset(jobs[i].path);
+                    Prepacked[jobs[i].path] = jobs[i].sig;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            foreach (var j in jobs) FixBaseAlphaImporter(j.path);
+        }
+
+        /// <summary>先に作ったのに使われなかった画像（このとき新しく作ったものだけ）を消す</summary>
+        static void DropUnusedPrepacked()
+        {
+            foreach (var p in Prepacked.Keys.Where(PrepackedNew.Contains).ToList()) AssetDatabase.DeleteAsset(p);
+            Prepacked.Clear(); PrepackedNew.Clear();
+        }
+
+        /// <summary>ベースカラー（無ければ baseGamma の色）の RGB と、オパシティの 1 チャンネルを A にした画素</summary>
+        static Color32[] ComposeBaseAlpha(string basePath, Color baseGamma, string opaPath, Tex opaT, float opaVal, out int w, out int h)
+        {
+            w = h = 0;
             var op = ReadPixelsRaw(opaPath, false, out int ow, out int oh);
             if (op == null) return null;
             var bp = ReadPixelsRaw(basePath, true, out int bw, out int bh);
-            int w = bp != null ? bw : ow, h = bp != null ? bh : oh;
+            w = bp != null ? bw : ow; h = bp != null ? bh : oh;
             var outPx = new Color32[w * h];
             var bc = (Color32)baseGamma;
             int ch = opaT?.ch == "g" ? 1 : opaT?.ch == "b" ? 2 : opaT?.ch == "a" ? 3 : 0;
@@ -490,20 +622,7 @@ namespace StockPasteUsd
                     outPx[y * w + x] = c;
                 }
             }
-            var t = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
-            t.SetPixels32(outPx); t.Apply();
-            File.WriteAllBytes(outPath, t.EncodeToPNG());
-            UnityEngine.Object.DestroyImmediate(t);
-            Want[outPath] = (true, false);
-            AssetDatabase.ImportAsset(outPath, ImportAssetOptions.ForceSynchronousImport);
-            if (AssetImporter.GetAtPath(outPath) is TextureImporter ti &&
-                (ti.alphaSource != TextureImporterAlphaSource.FromInput || !ti.sRGBTexture || ti.textureType != TextureImporterType.Default))
-            {
-                ti.textureType = TextureImporterType.Default; ti.sRGBTexture = true;
-                ti.alphaSource = TextureImporterAlphaSource.FromInput; ti.wrapMode = TextureWrapMode.Repeat;
-                ti.SaveAndReimport();
-            }
-            return AssetDatabase.LoadAssetAtPath<Texture2D>(outPath);
+            return outPx;
         }
 
         /// <summary>オパシティのテクスチャがあれば、ベースカラー + アルファの画像を作って返す（無ければ null）</summary>
@@ -1676,15 +1795,62 @@ namespace StockPasteUsd
                                  + string.Join(", ", names.Distinct().ToArray()));
         }
 
+        internal const string OriginTag = "spu_origin:";
+
+        /// <summary>貼ったときの共通マテリアル（origin）と、貼った直後の Unity の値（built）を .mat の meta（userData）に覚える。
+        /// 書き出し（Exporter.WriteMaterial）が MatLang.Carry で、Unity が表現できない値と元のソフトの母語層を戻すのに使う。
+        /// ストックから作った .mat（outDir の中）だけに書く（元のプロジェクトのマテリアルそのものを使ったときは触らない）</summary>
+        internal static void RememberOrigin(Material m, Dictionary<string, object> origin, string outDir) => RememberOriginTile(m, origin, outDir, null);
+
+        /// <summary>RememberOrigin の UDIM のタイルごとの .mat 用（tile = タイル番号。記録の画像の名前を書き出しと同じ &lt;UDIM&gt; の形にする）</summary>
+        internal static void RememberOriginTile(Material m, Dictionary<string, object> origin, string outDir, string tile)
+        {
+            try
+            {
+                var p = AssetDatabase.GetAssetPath(m).Replace('\\', '/');
+                if (string.IsNullOrEmpty(p) || !p.StartsWith(outDir.Replace('\\', '/') + "/", StringComparison.OrdinalIgnoreCase)) return;
+                var imp = AssetImporter.GetAtPath(p);
+                if (imp == null) return;
+                // dir = 貼ったストック（プロジェクト内のコピー）。origin の画像の相対パスはここから探す（書き出しで新しいストックに入れ直す）
+                // プロジェクトの中ならプロジェクトからの相対（Assets/...）で覚える（プロジェクトを移しても見つかる。自動点検 1248 No.2）
+                var full = System.IO.Path.GetFullPath(outDir + "/..").Replace('\\', '/');
+                var projRoot = System.IO.Path.GetFullPath(Application.dataPath + "/..").Replace('\\', '/').TrimEnd('/') + "/";
+                var dir = full.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase) ? full.Substring(projRoot.Length) : full;
+                var rec = new Dictionary<string, object> { { MatLang.OriginKey, origin }, { "built", Exporter.DescribeForRecord(m, tile) },
+                                                            { "dir", dir } };
+                var u = OriginTag + MatLang.Json(rec);
+                if (imp.userData == u) return;
+                imp.userData = u;
+                AssetDatabase.WriteImportSettingsIfDirty(p);
+            }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] 貼ったマテリアルの記録を残せません（書き出しで元の値を戻せません）: " + m.name + ": " + e.Message); }
+        }
+
         /// <summary>ペーストしたオブジェクトのマテリアルを作り直す。stockDir はストック（プロジェクト内コピー）のフォルダ</summary>
         public static void Apply(GameObject root, string stockAssetDir)
         {
             var jsonPath = Path.Combine(stockAssetDir, "materials.json");
             if (!File.Exists(jsonPath)) return;
+            // 段階ごとの時間（ログの「時間（マテリアル）」。速さを測る tests/dcc/run_speed.py が読む）
+            var swT = System.Diagnostics.Stopwatch.StartNew(); var lapT = new List<string>();
+            Action<string> LapT = n => { lapT.Add(n + " " + swT.Elapsed.TotalSeconds.ToString("0.00") + "s"); swT.Restart(); };
             Dictionary<string, object> mats, binds;
-            try { var root0 = ParseJson(File.ReadAllText(jsonPath)); mats = D(root0, "materials"); binds = D(root0, "bindings"); }
+            Dictionary<string, object> v2 = null;
+            try { var root0 = ParseJson(File.ReadAllText(jsonPath)); mats = D(root0, "materials"); binds = D(root0, "bindings"); v2 = D(root0, "materials_v2"); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] materials.json を読めません: " + e.Message); return; }
-            if (mats == null || mats.Count == 0) return;
+            // 共通言語 v2 があればそれを使う（組み立ては v1 の名前で読むので、MatLang.ToV1 の写しにする。v2 だけの値は "_v2_only"）。
+            // Unity の母語層が natives に残っていれば native に戻す（Unity → 他のソフト → Unity で元のマテリアルに戻る）。
+            // 貼ったときの共通マテリアル（origin）は、書き出しで Unity が表現できない値を戻すために .mat に覚えておく（RememberOrigin）
+            var origins = new Dictionary<string, Dictionary<string, object>>();
+            var src0 = v2 != null && v2.Count > 0 ? v2 : mats;
+            if (src0 == null || src0.Count == 0) return;
+            mats = new Dictionary<string, object>();
+            foreach (var kv in src0)
+            {
+                if (!(kv.Value is Dictionary<string, object> d)) continue;
+                origins[kv.Key] = MatLang.Upgrade(d);
+                mats[kv.Key] = MatLang.ToV1(MatLang.NativeFor(MatLang.Upgrade(d), "unity"));
+            }
             // 割り当て表が無いストック（古い Unity 版の書き出しなど）は、USD テキストの割り当てから作る
             // （USD の読み込みがマテリアルを付けない環境 = HDRP などでも、どのスロットに何が入るか分かるように）
             if (binds == null || binds.Count == 0) binds = BindingsFromUsda(stockAssetDir);
@@ -1722,12 +1888,20 @@ namespace StockPasteUsd
                 return best.Count == 1 ? best[0] : null;
             }
             var usedFiles = new HashSet<string>(byKey.Values.Select(d => d["_file"] as string), StringComparer.OrdinalIgnoreCase);
+            LapT("準備");
             try { PrefetchTextures(mats, stockAssetDir); }
             catch (Exception e) { Debug.LogWarning("[StockPasteUSD] テクスチャの事前読み込みをスキップ: " + e.Message); }
+            LapT("テクスチャ");
+            var outDir0 = stockAssetDir.Replace('\\', '/') + "/Materials";
+            Directory.CreateDirectory(outDir0);
+            try { PrepackBaseAlpha(mats, stockAssetDir, outDir0); }
+            catch (Exception e) { Prepacked.Clear(); PrepackedNew.Clear(); Debug.LogWarning("[StockPasteUSD] オパシティの画像を先にまとめて作れません（1 枚ずつ作ります）: " + e.Message); }
+            LapT("オパシティの画像");
 
             var outDir = stockAssetDir.Replace('\\', '/') + "/Materials";
             Directory.CreateDirectory(outDir);
             var built = new Dictionary<string, Material>();
+            var slowBuilds = new List<string>();      // 組むのに 0.1 秒を超えたマテリアル（時間のログ用）
             HdrpSss.Clear();
             bool character = root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Any(x => x.bones != null && x.bones.Length > 0);
             var kind = Decide(character);
@@ -1745,9 +1919,13 @@ namespace StockPasteUsd
                     if (m == null)
                     {
                         // 1 個の失敗（ディスクの書き込みエラーなど）で全部を止めない。そのマテリアルだけ読み込んだままにする
+                        var swB = System.Diagnostics.Stopwatch.StartNew();
                         try { m = Build(cm, stockAssetDir, outDir, tile, kind); }
                         catch (Exception e) { Debug.LogWarning("[StockPasteUSD] マテリアル「" + key + (tile != null ? " " + tile : "") + "」を組めませんでした（読み込んだままにします）: " + e.Message); m = null; }
+                        if (swB.Elapsed.TotalSeconds > 0.1) slowBuilds.Add(key + " " + swB.Elapsed.TotalSeconds.ToString("0.00") + "s");
                     }
+                    // UDIM のタイルごとの .mat にも同じ origin を覚える（書き出すと元の <UDIM> の画像に戻る。Codex 通し点検 1219 No.4）
+                    if (m != null && origins.TryGetValue(key, out var org)) RememberOriginTile(m, org, outDir, tile);
                     built[k] = m;
                 }
                 return m;
@@ -1848,8 +2026,12 @@ namespace StockPasteUsd
                 }
                 r.sharedMaterials = newMats.ToArray();
             }
+            DropUnusedPrepacked();
+            LapT("組み立て・割り当て");
             HdrpThickness(root);
             AssetDatabase.SaveAssets();
+            LapT("保存");
+            Debug.Log("[StockPasteUSD] 時間（マテリアル）: " + string.Join(" / ", lapT) + (slowBuilds.Count > 0 ? "（時間の掛かったもの: " + string.Join(", ", slowBuilds) + "）" : ""));
             if (unmatched.Count > 0)
                 Debug.LogWarning("[StockPasteUSD] ストックのマテリアルが分からないスロットがあります（既定の灰色 / 読み込んだままにしました）: " + string.Join(", ", unmatched));
             var how = kind == Kind.Tmpl ? "テンプレート: " + Template.name : kind == Kind.Lil ? "lilToon" : kind == Kind.Toon ? "内蔵トゥーン（lilToon を入れると lilToon で組みます）" : Pipeline() + " Lit" + (MaterialMode == Mode.Auto && !character ? "（背景・小物）" : "");

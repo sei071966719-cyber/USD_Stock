@@ -36,6 +36,133 @@ namespace StockPasteUsd
         static string Esc(string s) => (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
 
         static string _texDir;      // 書き出し中のストックの textures フォルダ
+        static bool _relOnly;       // コピーせずに、書き出したときと同じ形のパス（./textures/<フォルダのハッシュ>/名前）を返す（貼った直後の記録用）
+
+        /// <summary>貼った直後の記録（built）。画像のパスは書き出しと同じ形にする（書き出しの値と比べて「変えたか」を見るため）</summary>
+        /// <summary>tile = UDIM のタイルごとの .mat のタイル番号。書き出しと同じく画像の名前のタイル番号を &lt;UDIM&gt; に戻した形で記録する
+        /// （書き出しはタイル別の .mat を 1 つにまとめて &lt;UDIM&gt; で書くので、記録も同じ形でないと「変えた」と見なされる）</summary>
+        internal static Dictionary<string, object> DescribeForRecord(Material m, string tile = null)
+        {
+            var keep = _texDir; var keepTile = _tile; _texDir = null; _relOnly = true; _tile = tile;
+            try { return Describe(m, m.name, false); }
+            finally { _relOnly = false; _texDir = keep; _tile = keepTile; }
+        }
+
+        /// <summary>貼ったときの記録から持ち越した画像（Unity が表現できない値・元のソフトの母語層の画像）を、新しいストックの textures に入れ直す。
+        /// 元のストックのキャッシュ（../../texcache/...）を指したままだと、元のストックを消してキャッシュが片付くと見つからなくなる（自動点検 1209 No.2）。
+        /// srcDir = 貼ったストック（プロジェクト内のコピー）のフォルダ</summary>
+        /// <summary>貼ったストックのフォルダ。記録はプロジェクトからの相対（新しい記録）か絶対（前の記録）。
+        /// 絶対のフォルダが無い（プロジェクトを移した）ときは、今の .mat の場所（&lt;ストック&gt;/Materials/x.mat）から戻す（自動点検 1248 No.2）</summary>
+        static string OriginDir(string dir, Material m)
+        {
+            var projRoot = Path.GetFullPath(Application.dataPath + "/..");
+            if (!string.IsNullOrEmpty(dir))
+            {
+                var p = Path.IsPathRooted(dir) ? dir : Path.Combine(projRoot, dir);
+                if (Directory.Exists(p)) return Path.GetFullPath(p);
+            }
+            var a = AssetDatabase.GetAssetPath(m);
+            if (string.IsNullOrEmpty(a)) return null;
+            var guess = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(Path.Combine(projRoot, a))));
+            return guess != null && File.Exists(Path.Combine(guess, "materials.json")) ? guess : null;
+        }
+
+        static void Rebundle(object o, string srcDir)
+        {
+            if (_texDir == null) return;
+            if (o is List<object> l) { foreach (var x in l) Rebundle(x, srcDir); return; }
+            if (!(o is Dictionary<string, object> d)) return;
+            // 共通マテリアルの画像（{"file", "cs" / "ch"}）
+            if (d.TryGetValue("file", out var fo) && fo is string f && (d.ContainsKey("cs") || d.ContainsKey("ch")))
+            {
+                // キャッシュ（file）が無ければ、貼ったときと同じく元の画像（src）を入れる（自動点検 1248 No.3）
+                var p = BundleSrc(f, srcDir) ?? (d.TryGetValue("src", out var so) && so is string s && s != f ? BundleSrc(s, srcDir) : null);
+                if (p != null) d["file"] = p;
+            }
+            // 母語層の画像（{"path", "bundled"}）
+            if (d.TryGetValue("bundled", out var bo) && bo is string b)
+            {
+                var p = BundleSrc(b, srcDir) ?? (d.TryGetValue("path", out var po) && po is string pp ? BundleSrc(pp, srcDir) : null);
+                if (p != null) d["bundled"] = p;
+            }
+            foreach (var v in d.Values.ToList()) if (v is Dictionary<string, object> || v is List<object>) Rebundle(v, srcDir);
+        }
+
+        /// <summary>f（ストックからの相対か絶対。&lt;UDIM&gt; も）を探して新しいストックの textures にコピーし、新しいパスを返す。見つからなければ null（元のまま）。
+        /// "./textures/..."（元のストックに同梱の画像）は、新しいストックに同じ相対パスでコピーする（自動点検 1248 No.1: 前は何もせず、新しいストックに無かった）</summary>
+        // パスの関数（Path.IsPathRooted など）は Unity の Mono で "<" を不正な文字として例外にする（UDIM の画像の書き出しで実測）。
+        // パスを扱う間は <UDIM> を記号 UdimMark に置き換え、返すときに戻す
+        const string UdimMark = "__SPU_UDIM__";
+        static string BundleSrc(string f, string srcDir)
+        {
+            if (string.IsNullOrEmpty(f)) return null;
+            return BundleSrcSafe(f.Replace("<UDIM>", UdimMark), srcDir)?.Replace(UdimMark, "<UDIM>");
+        }
+        static string BundleSrcSafe(string f, string srcDir)
+        {
+            if (string.IsNullOrEmpty(f)) return null;
+            var newStock = Path.GetDirectoryName(_texDir.TrimEnd('\\', '/'));
+            string full = null;
+            if (f.StartsWith("./textures/"))
+            {
+                var dst0 = Path.GetFullPath(Path.Combine(newStock, f));
+                var name0 = Path.GetFileName(dst0);
+                var src0 = srcDir != null ? Path.GetFullPath(Path.Combine(srcDir, f)) : null;
+                var sd = src0 != null ? Path.GetDirectoryName(src0) : null;
+                if (sd == null || !Directory.Exists(sd))
+                    return !name0.Contains(UdimMark) && File.Exists(dst0) ? f : null;   // 元が無い: 新しいストックにあればそれ（同じ書き出しで入れた）
+                var re0 = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(name0).Replace(UdimMark, @"\d{4}") + "$");
+                var srcs = Directory.GetFiles(sd).Where(t => re0.IsMatch(Path.GetFileName(t))).ToList();
+                if (srcs.Count == 0) return !name0.Contains(UdimMark) && File.Exists(dst0) ? f : null;
+                // 同じ相対パスに別の画像がもうある（別のストックの ./textures/abc/base.png など）: 上書きも共有もせず、
+                // 元のフォルダごとのハッシュのフォルダに入れる（自動点検 1606 No.1。UDIM はタイル一式で判定）
+                var dd = Path.GetDirectoryName(dst0);
+                bool clash = srcs.Any(t => File.Exists(Path.Combine(dd, Path.GetFileName(t))) && !SameBytes(t, Path.Combine(dd, Path.GetFileName(t))));
+                if (!clash && name0.Contains(UdimMark) && Directory.Exists(dd))
+                {
+                    // UDIM はタイルの組も同じときだけ共有する（別のストックの 1001 と 1002 が同じフォルダに混ざり、
+                    // 片方のマテリアルからもう片方のタイルが見えた。2026-12-19 自動レビュー 1833 No.2）
+                    var have = Directory.GetFiles(dd).Select(Path.GetFileName).Where(x => re0.IsMatch(x)).OrderBy(x => x).ToList();
+                    var want = srcs.Select(Path.GetFileName).OrderBy(x => x).ToList();
+                    clash = have.Count > 0 && !have.SequenceEqual(want);
+                }
+                if (!clash)
+                {
+                    Directory.CreateDirectory(dd);
+                    foreach (var t in srcs) { var d0 = Path.Combine(dd, Path.GetFileName(t)); if (!File.Exists(d0)) File.Copy(t, d0); }
+                    return f;
+                }
+                full = src0;                                                            // 下の通常の入れ方（textures/<元のフォルダのハッシュ>/）へ
+            }
+            if (full == null)
+            foreach (var c in new[] { Path.IsPathRooted(f) ? f : null, srcDir != null && !Path.IsPathRooted(f) ? Path.Combine(srcDir, f) : null })
+            {
+                if (c == null) continue;
+                var cf = Path.GetFullPath(c);
+                // UDIM はタイルが 1 枚でもあるときだけ（フォルダだけあってタイルが無いのに同梱成功にしていた。2026-12-19 自動レビュー 2153 No.4）
+                if (File.Exists(cf) || (cf.Contains(UdimMark) && UdimTiles(cf).Count > 0)) { full = cf; break; }
+            }
+            if (full == null) return null;
+            var sub = SubDirOf(Path.GetDirectoryName(full));
+            var dir = Path.Combine(_texDir, sub);
+            Directory.CreateDirectory(dir);
+            var name = Path.GetFileName(full);
+            if (name.Contains(UdimMark))
+            {
+                foreach (var t in UdimTiles(full))
+                    if (!File.Exists(Path.Combine(dir, Path.GetFileName(t)))) File.Copy(t, Path.Combine(dir, Path.GetFileName(t)));
+            }
+            else if (!File.Exists(Path.Combine(dir, name))) File.Copy(full, Path.Combine(dir, name));
+            return "./textures/" + sub + "/" + name;
+        }
+        /// <summary>UdimMark を含むパスに当てはまるタイルの画像（フォルダが無ければ空）</summary>
+        static List<string> UdimTiles(string pathWithMark)
+        {
+            var dir = Path.GetDirectoryName(pathWithMark);
+            if (dir == null || !Directory.Exists(dir)) return new List<string>();
+            var re = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(Path.GetFileName(pathWithMark)).Replace(UdimMark, @"\d{4}") + "$");
+            return Directory.GetFiles(dir).Where(t => re.IsMatch(Path.GetFileName(t))).ToList();
+        }
         static string _tile;        // 書き出し中のマテリアルが UDIM の 1 タイル分なら、そのタイル番号
 
         /// <summary>"名前_1001" のようなタイル別マテリアルなら (元の名前, タイル番号)</summary>
@@ -69,7 +196,8 @@ namespace StockPasteUsd
                     {
                         var pat = rx.Replace(fname, "<UDIM>", 1);
                         var re = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(pat).Replace("<UDIM>", @"\d{4}") + "$");
-                        if (texDir == null) return Path.Combine(Path.GetDirectoryName(full), pat).Replace('\\', '/');
+                        // pat は "<" を含むので Path.Combine を使わない（Mono が不正な文字として例外にする）
+                        if (texDir == null) return _relOnly ? "./textures/" + sub + "/" + pat : Path.GetDirectoryName(full).Replace('\\', '/') + "/" + pat;
                         Directory.CreateDirectory(texDir);
                         foreach (var f in Directory.GetFiles(Path.GetDirectoryName(full)))
                         {
@@ -79,13 +207,31 @@ namespace StockPasteUsd
                         return "./textures/" + sub + "/" + pat;
                     }
                 }
-                if (texDir == null) return full.Replace('\\', '/');
+                if (texDir == null) return _relOnly ? "./textures/" + sub + "/" + fname : full.Replace('\\', '/');
                 Directory.CreateDirectory(texDir);
                 var dst = Path.Combine(texDir, fname);
                 if (!File.Exists(dst)) File.Copy(full, dst);
                 return "./textures/" + sub + "/" + fname;
             }
             return null;
+        }
+
+        static bool SameBytes(string a, string b)
+        {
+            var fa = new FileInfo(a); var fb = new FileInfo(b);
+            if (fa.Length != fb.Length) return false;
+            using (var sa = File.OpenRead(a)) using (var sb = File.OpenRead(b))
+            {
+                var x = new byte[1 << 16]; var y = new byte[1 << 16];
+                int n;
+                while ((n = sa.Read(x, 0, x.Length)) > 0)
+                {
+                    int m = 0;
+                    while (m < n) { int k = sb.Read(y, m, n - m); if (k <= 0) return false; m += k; }
+                    for (int i = 0; i < n; i++) if (x[i] != y[i]) return false;
+                }
+            }
+            return true;
         }
 
         static string SubDirOf(string dir)
@@ -124,8 +270,16 @@ namespace StockPasteUsd
             return c.linear;
         }
 
-        static void WriteMaterial(StringBuilder sb, Material m, string name)
+        /// <summary>Unity のマテリアルから読み取った値（書き出しの UsdPreviewSurface と共通マテリアルの両方で使う）</summary>
+        class Look
         {
+            public Color c, emi; public float metal, rough, nrmScale; public bool emission, transparent;
+            public string baseTex, baseCs, nrmTex, metalTex, smoothTex, smoothCh, emiTex;
+        }
+
+        static Look ReadLook(Material m)
+        {
+            var L = new Look();
             Color c = Color.white;
             foreach (var p in new[] { "_BaseColor", "_Color" }) if (m.HasProperty(p)) { c = m.GetColor(p); break; }
             c = c.linear;                                   // Unity の色は sRGB。USD / 共通マテリアルはリニア
@@ -154,37 +308,92 @@ namespace StockPasteUsd
                              : m.HasProperty("_TransparentMode") ? m.GetFloat("_TransparentMode") >= 1f
                              : lil ? m.shader.name.Contains("Transparent") || m.shader.name.Contains("Cutout")
                              : (m.HasProperty("_Mode") && m.GetFloat("_Mode") >= 2f);
+            L.c = c; L.emi = emi; L.metal = metal; L.rough = rough; L.nrmScale = nrmScale; L.emission = emission; L.transparent = transparent;
+            L.baseTex = baseTex; L.baseCs = baseCs; L.nrmTex = nrmTex; L.metalTex = metalTex; L.smoothTex = smoothTex; L.smoothCh = smoothCh; L.emiTex = emiTex;
+            return L;
+        }
+
+        static List<object> L3(Color c) => new List<object> { (double)c.r, (double)c.g, (double)c.b };
+        static Dictionary<string, object> Tx(string file, string cs, string ch, bool invert = false)
+        {
+            var t = new Dictionary<string, object> { { "file", file }, { "cs", cs }, { "ch", ch } };
+            if (invert) t["invert"] = true;
+            return t;
+        }
+
+        /// <summary>Unity のマテリアル → 共通マテリアル v2（Unity が持てる値だけ。withNative なら母語層 = 全設定も）。
+        /// 貼った直後の記録（built）にも使う（MaterialBuilder.RememberOrigin）</summary>
+        internal static Dictionary<string, object> Describe(Material m, string name, bool withNative)
+        {
+            var L = ReadLook(m);
+            var cm = new Dictionary<string, object> { { "schema", (double)MatLang.Schema }, { "units", new Dictionary<string, object> { { "length", "cm" }, { "thin_film", "um" }, { "luminance", "nit" } } },
+                                                      { "name", name }, { "model", "unity" } };
+            var bc = new Dictionary<string, object> { { "value", L3(L.c) } };
+            if (L.baseTex != null) bc["tex"] = Tx(L.baseTex, L.baseCs, "rgb");
+            cm["base_color"] = bc;
+            var mt = new Dictionary<string, object> { { "value", (double)L.metal } };
+            if (L.metalTex != null) mt["tex"] = Tx(L.metalTex, "raw", "r");
+            cm["base_metalness"] = mt;
+            var rg = new Dictionary<string, object> { { "value", (double)L.rough } };
+            // Unity はスムースネス（= 1 - ラフネス）をテクスチャの A に持つので、反転して渡す
+            if (L.smoothTex != null) rg["tex"] = Tx(L.smoothTex, "raw", L.smoothCh, true);
+            cm["specular_roughness"] = rg;
+            if (L.nrmTex != null)
+                cm["geometry_normal"] = new Dictionary<string, object> { { "tex", Tx(L.nrmTex, "raw", "rgb") }, { "strength", (double)L.nrmScale }, { "flip_y", false } };
+            if (L.emission)
+            {
+                // Unity の発光色（リニア）は「強さ 1 × 色」= 1000 nits × 色（共通言語の基準 display_nits_per_unit）
+                cm["emission_luminance"] = new Dictionary<string, object> { { "value", MatLang.NitsPerUnit } };
+                var ec = new Dictionary<string, object> { { "value", L3(L.emi) } };
+                if (L.emiTex != null) ec["tex"] = Tx(L.emiTex, "srgb_texture", "rgb");
+                cm["emission_color"] = ec;
+            }
+            if (L.transparent) cm["geometry_opacity"] = new Dictionary<string, object> { { "value", (double)L.c.a } };
+            if (withNative)
+            {
+                try { cm["native"] = MaterialBuilder.ParseJson(NativeJson(m)); }
+                catch (Exception e) { Debug.LogWarning("[StockPasteUSD] Unity のマテリアル設定をそのまま保存できません: " + m.name + ": " + e.Message); }
+            }
+            return cm;
+        }
+
+        /// <summary>貼ったときの記録（MaterialBuilder.RememberOrigin が .mat の meta の userData に書いたもの）</summary>
+        static (Dictionary<string, object> origin, Dictionary<string, object> built, string dir) ReadOrigin(Material m)
+        {
+            try
+            {
+                var imp = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(m));
+                var u = imp != null ? imp.userData : null;
+                if (string.IsNullOrEmpty(u) || !u.StartsWith(MaterialBuilder.OriginTag)) return (null, null, null);
+                var d = MaterialBuilder.ParseJson(u.Substring(MaterialBuilder.OriginTag.Length)) as Dictionary<string, object>;
+                return (d?[MatLang.OriginKey] as Dictionary<string, object>, d != null && d.TryGetValue("built", out var b) ? b as Dictionary<string, object> : null,
+                        OriginDir(d != null && d.TryGetValue("dir", out var dd) ? dd as string : null, m));
+            }
+            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] 貼ったときのマテリアルの記録を読めません: " + m.name + ": " + e.Message); return (null, null, null); }
+        }
+
+        static void WriteMaterial(StringBuilder sb, Material m, string name)
+        {
+            var L = ReadLook(m);
+            Color c = L.c; float metal = L.metal, rough = L.rough;
+            string baseTex = L.baseTex, metalTex = L.metalTex, nrmTex = L.nrmTex;
             string path = "/Looks/" + name;
 
-            // 共通マテリアル（他のツールはこれを読んで標準ノードを組み立てる）
-            var j = new StringBuilder();
-            j.Append("{\"name\": \"" + Esc(name) + "\", \"model\": \"unity\"");
-            j.Append(", \"base_color\": {\"value\": [" + F(c.r) + ", " + F(c.g) + ", " + F(c.b) + "]");
-            if (baseTex != null) j.Append(", \"tex\": {\"file\": \"" + Esc(baseTex) + "\", \"cs\": \"" + baseCs + "\", \"ch\": \"rgb\"}");
-            j.Append("}, \"metalness\": {\"value\": " + F(metal));
-            if (metalTex != null) j.Append(", \"tex\": {\"file\": \"" + Esc(metalTex) + "\", \"cs\": \"raw\", \"ch\": \"r\"}");
-            j.Append("}, \"specular_roughness\": {\"value\": " + F(rough));
-            // Unity はスムースネス（= 1 - ラフネス）をテクスチャの A に持つので、反転して渡す
-            if (smoothTex != null) j.Append(", \"tex\": {\"file\": \"" + Esc(smoothTex) + "\", \"cs\": \"raw\", \"ch\": \"" + smoothCh + "\", \"invert\": true}");
-            j.Append("}");
-            if (nrmTex != null)
-                j.Append(", \"normal\": {\"tex\": {\"file\": \"" + Esc(nrmTex) + "\", \"cs\": \"raw\", \"ch\": \"rgb\"}, \"strength\": " + F(nrmScale) + ", \"flip_y\": false}");
-            if (emission)
+            // 共通マテリアル v2（他のツールはこれを読んで標準ノードを組み立てる）。
+            // 貼ったマテリアルなら、Unity で表現できない値（SSS・コートなど）と元のソフトの母語層を貼ったときの記録から戻す（MatLang.Carry）
+            var cm = Describe(m, name, true);
+            var rec = ReadOrigin(m);
+            if (rec.origin != null)
             {
-                j.Append(", \"emission_weight\": {\"value\": 1.0}, \"emission_color\": {\"value\": [" + F(emi.r) + ", " + F(emi.g) + ", " + F(emi.b) + "]");
-                if (emiTex != null) j.Append(", \"tex\": {\"file\": \"" + Esc(emiTex) + "\", \"cs\": \"srgb_texture\", \"ch\": \"rgb\"}");
-                j.Append("}");
+                cm = MatLang.Carry(cm, rec.origin, MatLang.UnityExpressible, "unity", rec.built);
+                Rebundle(cm, rec.dir);
             }
-            if (transparent) j.Append(", \"opacity\": {\"value\": " + F(c.a) + "}");
-            try { j.Append(", \"native\": " + NativeJson(m)); }
-            catch (Exception e) { Debug.LogWarning("[StockPasteUSD] Unity のマテリアル設定をそのまま保存できません: " + m.name + ": " + e.Message); }
-            j.Append("}");
-            _json[name] = j.ToString();
+            _cms[name] = cm;
 
             sb.AppendLine("    def Material \"" + name + "\"");
             sb.AppendLine("    {");
             sb.AppendLine("        token outputs:surface.connect = <" + path + "/surface.outputs:surface>");
-            sb.AppendLine("        custom string stockPaste:material = \"" + Esc(j.ToString()) + "\"");
+            sb.AppendLine("        custom string stockPaste:material = \"" + Esc(MatLang.Json(cm)) + "\"");
             sb.AppendLine("        def Shader \"surface\"");
             sb.AppendLine("        {");
             sb.AppendLine("            uniform token info:id = \"UsdPreviewSurface\"");
@@ -574,7 +783,7 @@ namespace StockPasteUsd
             UnityEngine.Object.DestroyImmediate(baked);
         }
 
-        static Dictionary<string, string> _json = new Dictionary<string, string>();
+        static Dictionary<string, Dictionary<string, object>> _cms = new Dictionary<string, Dictionary<string, object>>();
 
         // 書き出すアニメーション（選択の Animator / Animation が持つクリップ）。frames = 最後のフレーム番号
         static (AnimationClip clip, GameObject root, int frames, float fps) _anim;
@@ -626,7 +835,7 @@ namespace StockPasteUsd
         /// <summary>次のストックの名前（ウィンドウの名前欄。空なら選んだオブジェクトの名前）</summary>
         internal static string NextName;
 
-        [MenuItem("Stock USD/選択をストック", false, 0)]
+        [MenuItem("Stock USD/Stock Selection", false, 0)]
         public static void StockSelection()
         {
             if (!Core.ProjectPathOk()) return;
@@ -647,7 +856,7 @@ namespace StockPasteUsd
             string tmp = Path.Combine(stocks, "." + id);
             Directory.CreateDirectory(tmp);
             _texDir = Path.Combine(tmp, "textures");
-            _json.Clear();
+            _cms.Clear();
             // スキンメッシュのアニメーション（Animator のクリップ）も書き出す
             _anim = skins.Count > 0 ? FindClip(Selection.gameObjects) : (null, null, 0, 0f);
             try
@@ -727,11 +936,11 @@ namespace StockPasteUsd
                 // 割り当て表（メッシュ名 → サブメッシュ順のマテリアル名）も Python 版と同じ形で書く。
                 // USD の読み込みがマテリアルを付けない環境（HDRP など）でも、貼り付け側がスロットを埋められるように
                 var binds = MaterialBuilder.BindingsFromUsda(tmp) ?? new Dictionary<string, object>();
-                File.WriteAllText(Path.Combine(tmp, "materials.json"),
-                    "{\"version\": 1, \"working_space\": \"lin_rec709\", \"materials\": {" +
-                    string.Join(", ", _json.Select(kv => "\"" + Esc(kv.Key) + "\": " + kv.Value)) + "}, \"bindings\": {" +
-                    string.Join(", ", binds.Select(kv => "\"" + Esc(kv.Key) + "\": [" +
-                        string.Join(", ", ((List<object>)kv.Value).Select(x => "\"" + Esc(x as string ?? "") + "\"")) + "]")) + "}}", new UTF8Encoding(false));
+                // "materials" = v1 の写し（v3.x の Unity パッケージが読める形）、"materials_v2" = 共通言語 v2（Python の core.write_materials_json と同じ形）
+                var mj = new Dictionary<string, object> { { "version", 1 }, { "schema", (double)MatLang.Schema }, { "working_space", "lin_rec709" },
+                    { "materials", _cms.ToDictionary(kv => kv.Key, kv => (object)MatLang.ToV1(kv.Value)) },
+                    { "materials_v2", _cms.ToDictionary(kv => kv.Key, kv => (object)kv.Value) }, { "bindings", binds } };
+                File.WriteAllText(Path.Combine(tmp, "materials.json"), MatLang.Json(mj), new UTF8Encoding(false));
 
                 double now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
                 string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;

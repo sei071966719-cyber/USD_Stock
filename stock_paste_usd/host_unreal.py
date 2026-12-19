@@ -9,6 +9,7 @@ Unreal Engine アダプタ（UE 5.x。プロジェクトで「USD Importer」と
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -1230,6 +1231,9 @@ def import_usd(path, mats, o):
         tm.append(("cleanup", time.time()))
     if skels:
         core.log("スケルタルメッシュ: %s" % ", ".join("%s（モーフ %d）" % (m.get_name(), _morph_count(m)) for m in skels))
+    anims = [a for a in loaded if isinstance(a, unreal.AnimSequence)]
+    if anims and o.get("anim_lossless", True):
+        _set_lossless_bone_compression(anims)
     # アニメーション（キャラ全体の移動・ボーン・モーフ）はレベルシーケンスに入る。開いて再生できるようにレベルに置く
     seqs = [a for a in loaded if isinstance(a, unreal.LevelSequence)]
     # USD Importer はレイヤーごとにシーケンスを作り、ルートのレイヤーのシーケンス（LS_<読み込んだファイル名>）が
@@ -1270,6 +1274,43 @@ def import_usd(path, mats, o):
     return [a.get_actor_label() for a in new] or [os.path.basename(p) for p in paths]
 
 
+LOSSLESS_BONE = ROOT + "/Master/SPU_BoneCompression_Lossless"
+
+
+def _lossless_bone_compression():
+    """劣化しない骨の圧縮設定（AnimCompress_BitwiseCompressOnly を既定値のまま 1 つだけ持つ設定。既定値は回転 Float96NoW・
+    移動と拡大縮小は圧縮なし）。プロジェクトの既定（UE 5.7 は ACL）は非可逆で、貼った実リグの骨が元の USD から
+    最大 0.018 cm・0.19° ずれ、変形した点が 0.97 cm ずれた（2026-12-19 実測。圧縮前のキーは 0.0001 cm 以内で一致。
+    D:\\StockPasteUSD\\_test\\ue57_accuracy\\ue57_accuracy.md の「結果」）。エンジンの DefaultRecorderBoneCompression でも
+    0.017 cm 残ったので、自分で作る"""
+    if unreal.EditorAssetLibrary.does_asset_exist(LOSSLESS_BONE):
+        a = unreal.load_asset(LOSSLESS_BONE)
+        if isinstance(a, unreal.AnimBoneCompressionSettings):
+            return a
+    folder, name = LOSSLESS_BONE.rsplit("/", 1)
+    s = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, folder, unreal.AnimBoneCompressionSettings,
+                                                                unreal.AnimBoneCompressionSettingsFactory())
+    cls = unreal.load_class(None, "/Script/Engine.AnimCompress_BitwiseCompressOnly")
+    s.set_editor_property("codecs", [unreal.new_object(cls, outer=s)])
+    return s
+
+
+def _set_lossless_bone_compression(anims):
+    """貼ったアニメーションを劣化しない圧縮にする（set_editor_property は変更の通知＝再圧縮まで行う。
+    AnimationLibrary.set_bone_compression_settings は値を替えるだけで、再生は前の圧縮データのままだった）"""
+    try:
+        s = _lossless_bone_compression()
+    except Exception as e:
+        core.log("アニメーションの圧縮を劣化なしにできません（プロジェクトの既定のまま）: %s" % e)
+        return
+    for a in anims:
+        try:
+            a.set_editor_property("bone_compression_settings", s)
+        except Exception as e:
+            core.log("アニメーションの圧縮を劣化なしにできません %s: %s" % (a.get_name(), e))
+    core.log("アニメーションの骨の圧縮: 劣化なし（%s）%d 個" % (s.get_name(), len(anims)))
+
+
 # --------------------------------------------------------------------------------------
 # ライト（lights.read_lights の結果 → UE のライトのアクター）
 #   位置・向き: 貼り付け用の USD は Z-up・cm（up_and_mpu）。UE は Y が逆の左手系 → (x, -y, z)。
@@ -1277,6 +1318,30 @@ def import_usd(path, mats, o):
 #   強さ（lights.unreal_values）: 点・スポット・面光源 = cd（Candelas）、平行光源 = lux、SkyLight = 倍率
 #   色: UE の light_color は「フィルター」（強さ × 色）。色温度は色に焼き込む（UE の色温度の正規化は UsdLux と違うため）
 # --------------------------------------------------------------------------------------
+def _ortho_width_track(new, comp, samples):
+    """貼ったレベルシーケンスに、カメラの OrthoWidth の float トラックを足す（USD Importer は正投影の幅を動かさない。
+    以前は最初の値だけで、Maya の 1200 → 600 cm が終わりで 600 cm ずれていた。2026-12-19 ue57_accuracy の測定）。
+    キーはストックの時刻（USD の時刻 = シーケンスのフレーム。USD Importer の LevelSequence と同じ対応）に線形で打つ
+    （USD の時刻の間は線形補間）。足したキーの数を返す。シーケンスが無ければ 0"""
+    seqs = [a.get_sequence() for a in new if isinstance(a, unreal.LevelSequenceActor) and a.get_sequence() is not None]
+    if not seqs:
+        return 0
+    seq = seqs[0]
+    b = seq.add_possessable(comp)
+    tr = b.add_track(unreal.MovieSceneFloatTrack)
+    tr.set_property_name_and_path("OrthoWidth", "OrthoWidth")
+    sec = tr.add_section()
+    ts = [float(s["t"]) for s in samples]
+    sec.set_range(int(math.floor(min(ts))), int(math.floor(max(ts))) + 1)
+    ch = sec.get_all_channels()[0]
+    for s in samples:
+        t = float(s["t"])
+        f = int(math.floor(t))
+        ch.add_key(unreal.FrameNumber(f), float(s["hap"]) / 10.0, t - f, unreal.MovieSceneTimeUnit.DISPLAY_RATE,
+                   unreal.MovieSceneKeyInterpolation.LINEAR)
+    return len(samples)
+
+
 def _fix_ortho_cameras(paths, new):
     """USD Importer は正投影のカメラも CineCamera（透視）にする。USD の projection = orthographic のカメラを
     正投影（ProjectionMode ORTHOGRAPHIC、OrthoWidth = 見える幅 cm）に直す。幅はストックの値（track.read_track の hap = ワールドの mm）"""
@@ -1303,7 +1368,15 @@ def _fix_ortho_cameras(paths, new):
         s0 = C["samples"][0]
         comp.set_editor_property("ortho_width", float(s0["hap"]) / 10.0)          # mm → cm
         if len(set(round(s["hap"], 6) for s in C["samples"])) > 1:
-            core.log("カメラ %s: 正投影の幅のアニメーションは Unreal では最初の値だけにします" % C["name"])
+            n = 0
+            try:
+                n = _ortho_width_track(new, comp, C["samples"])
+            except Exception as e:
+                core.log("カメラ %s: 正投影の幅のアニメーションを付けられません: %s" % (C["name"], e))
+            if n:
+                core.log("カメラ %s: 正投影の幅のアニメーション（キー %d 個）" % (C["name"], n))
+            else:
+                core.log("カメラ %s: 正投影の幅のアニメーションは Unreal では最初の値だけにします" % C["name"])
         done.append(C["name"])
     if done:
         core.log("正投影のカメラ: %s" % ", ".join(done))
@@ -1765,6 +1838,8 @@ def apply_animation(data, o):
             raise
         else:
             ctrl.close_bracket(False)
+        if o.get("anim_lossless", True):
+            _set_lossless_bone_compression([seq])          # 貼り付けと同じく劣化しない圧縮に（プロジェクト既定の ACL では骨がずれる）
         # エディタのビューポートでもすぐ動くように、コンポーネントに割り当てて再生する
         try:
             cp.modify()
@@ -1833,8 +1908,21 @@ def _enable_in_uproject():
     if not os.path.exists(bak):
         import shutil
         shutil.copy2(path, bak)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent="\t", ensure_ascii=False)
+    # 一時ファイルに書いて読み直してから置き換える（途中で失敗しても .uproject を壊さない。
+    # 2026-12-19 自動レビュー No.3: 書き込み中の失敗で途中までの JSON が残ることを再現）
+    tmp = path + ".spu_tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent="\t", ensure_ascii=False)
+        with open(tmp, encoding="utf-8") as f:
+            json.load(f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     core.log("USD Importer を有効にしました（%s。元のファイルは .bak_stockpaste）" % path)
     return True
 
@@ -1979,11 +2067,11 @@ def startup():
         menus = unreal.ToolMenus.get()
         main = menus.find_menu("LevelEditor.MainMenu")
         sub = main.add_sub_menu("StockPasteUSD", "", "StockUSD", "Stock USD")
-        items = [("ストックウィンドウ...", "import stock_paste_usd.host_unreal as h; h.show_window()"),
-                 ("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()"),
-                 ("最新のストックをペースト", "import stock_paste_usd.core as c; c.paste_latest()")]
+        items = [("Library…", "import stock_paste_usd.host_unreal as h; h.show_window()"),
+                 ("Stock Selection", "import stock_paste_usd.core as c; c.stock_copy()"),
+                 ("Paste Latest", "import stock_paste_usd.core as c; c.paste_latest()")]
         if not usd_importer_enabled():
-            items.append(("USD Importer を有効にする（自動で再起動）", "import stock_paste_usd.host_unreal as h; h.ensure_usd_importer()"))
+            items.append(("Enable USD Importer (Auto Restart)", "import stock_paste_usd.host_unreal as h; h.ensure_usd_importer()"))
         for i, (lab, code) in enumerate(items):
             e = unreal.ToolMenuEntry(name="StockUSD_%d" % i, type=unreal.MultiBlockType.MENU_ENTRY)
             e.set_label(lab)

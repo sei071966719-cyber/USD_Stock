@@ -413,9 +413,9 @@ def show_window():
 
 def startup():
     m = nuke.menu("Nuke").addMenu("Stock USD")
-    m.addCommand("選択をストック", "import stock_paste_usd.core as c; c.stock_copy()")
-    m.addCommand("最新のストックをペースト", "import stock_paste_usd.core as c; c.paste_latest()")
+    m.addCommand("Stock Selection", "import stock_paste_usd.core as c; c.stock_copy()")
+    m.addCommand("Paste Latest", "import stock_paste_usd.core as c; c.paste_latest()")
     m.addSeparator()
-    m.addCommand("3D トラッキングの設定...", "import stock_paste_usd.host_nuke as h; h.track_settings()")
-    m.addCommand("Stock Paste USD ウィンドウ...", "import stock_paste_usd.host_nuke as h; h.show_window()")
+    m.addCommand("Tracking Settings…", "import stock_paste_usd.host_nuke as h; h.track_settings()")
+    m.addCommand("Library…", "import stock_paste_usd.host_nuke as h; h.show_window()")
     core.init(__import__(__name__, fromlist=["x"]))

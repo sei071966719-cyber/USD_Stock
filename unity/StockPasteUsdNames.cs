@@ -126,12 +126,14 @@ namespace StockPasteUsd
             {
                 if (!File.Exists(usdPath) || !IsCrate(usdPath)) return usdPath;
                 var stockDir = Path.GetDirectoryName(Path.GetFullPath(usdPath));
-                var tmpDir = TempDirOf(stockDir);
-                var dst = Path.Combine(tmpDir, Path.GetFileName(usdPath));
-                if (File.Exists(dst) && File.GetLastWriteTimeUtc(dst) >= File.GetLastWriteTimeUtc(usdPath)) { _temps.Add(Path.GetFullPath(dst)); return dst; }
                 var bytes = RewriteCrate(File.ReadAllBytes(usdPath), out int changed);
                 if (bytes == null || changed == 0) return usdPath;
+                // 毎回新しい名前のフォルダを作る（既にあるフォルダは使わない・消さない。
+                // 2026-12-19 自動レビュー No.2: 同じ名前の既存フォルダの中身まで消えることを再現）
+                var tmpDir = TempDirOf(stockDir);
+                if (Directory.Exists(tmpDir)) throw new IOException("一時フォルダの名前が重なりました: " + tmpDir);
                 Directory.CreateDirectory(tmpDir);
+                var dst = Path.Combine(tmpDir, Path.GetFileName(usdPath));
                 File.WriteAllBytes(dst, bytes);
                 _temps.Add(Path.GetFullPath(dst));
                 Debug.Log("[StockPasteUSD] 全角の名前（" + changed + " 個）を Unity の USD で読める名前にして読み込みます（貼ったあとの名前は元に戻します）");
@@ -157,7 +159,7 @@ namespace StockPasteUsd
         }
 
         static string TempDirOf(string stockDir) =>
-            Path.Combine(Path.GetDirectoryName(stockDir), ".spu_ascii_" + Path.GetFileName(stockDir));
+            Path.Combine(Path.GetDirectoryName(stockDir), ".spu_ascii_" + Path.GetFileName(stockDir) + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
         /// 一時コピーを消す（AsciiSource が作ったものだけ。そのすぐ上の .spu_ascii_ フォルダだけを消す）
         internal static void Cleanup(string asciiPath)

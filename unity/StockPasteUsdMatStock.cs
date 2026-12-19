@@ -148,6 +148,8 @@ namespace StockPasteUsd
             public Meta meta; public string dir;
             public Dictionary<string, Dictionary<string, object>> mats = new Dictionary<string, Dictionary<string, object>>();   // 照合キー → 共通マテリアル
             public Dictionary<string, object> raw;
+            // 照合キー → 貼ったときの共通マテリアル v2（作った .mat に覚え、書き出しで Unity が表現できない値を戻す。Codex 通し点検 1219 No.1）
+            public Dictionary<string, Dictionary<string, object>> origins = new Dictionary<string, Dictionary<string, object>>();
             public Dictionary<string, List<string>> hints = new Dictionary<string, List<string>>();
             public string Name(string key) => mats[key].TryGetValue("name", out var n) && n is string s && s.Length > 0 ? s : key;
         }
@@ -155,7 +157,8 @@ namespace StockPasteUsd
         /// ストックの materials.json と使うテクスチャをプロジェクト（Assets/StockPasteUSD/stocks/<id>）へコピーして読む
         static StockData Load(Meta m)
         {
-            var src = Path.Combine(Core.StockRoot(), "stocks", m.id);
+            var src = Core.StockDir(m);       // 一覧を読んだ場所（Core.Paste と同じ。自動レビュー 2026-12-19 No.4）
+            var stockRoot = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(src)));
             var jp = Path.Combine(src, "materials.json");
             if (!File.Exists(jp)) { Debug.LogError("[StockPasteUSD] materials.json がありません: " + src); return null; }
             var dst = AssetRoot + "/stocks/" + m.id;
@@ -165,7 +168,7 @@ namespace StockPasteUsd
             if (!Core.CopyUsedTextures(src, dst))
                 foreach (var h in m.tex_dirs ?? new string[0])
                 {
-                    var t = Path.Combine(Core.StockRoot(), "texcache", h);
+                    var t = Path.Combine(stockRoot, "texcache", h);
                     if (Directory.Exists(t)) Core.CopyDir(t, Path.Combine(AssetRoot, "texcache", h));
                 }
             var tx = Path.Combine(src, "textures");
@@ -176,7 +179,19 @@ namespace StockPasteUsd
             try
             {
                 var root = MaterialBuilder.ParseJson(File.ReadAllText(Path.Combine(dst, "materials.json")));
-                sd.raw = MaterialBuilder.Dict(root, "materials");
+                // 共通言語 v2 があればそれから（Unity の母語層が natives に残っていれば native に戻す。MaterialBuilder.Apply と同じ）
+                var v2 = MaterialBuilder.Dict(root, "materials_v2");
+                var src0 = v2 != null && v2.Count > 0 ? v2 : MaterialBuilder.Dict(root, "materials");
+                if (src0 != null)
+                {
+                    sd.raw = new Dictionary<string, object>();
+                    foreach (var kv in src0)
+                        if (kv.Value is Dictionary<string, object> d)
+                        {
+                            sd.origins[MaterialBuilder.MKey(kv.Key)] = MatLang.Upgrade(d);
+                            sd.raw[kv.Key] = MatLang.ToV1(MatLang.NativeFor(MatLang.Upgrade(d), "unity"));
+                        }
+                }
             }
             catch (Exception e) { Debug.LogError("[StockPasteUSD] materials.json を読めません: " + e.Message); return null; }
             if (sd.raw == null || sd.raw.Count == 0) { Debug.LogError("[StockPasteUSD] このストックにはマテリアルがありません: " + m.name); return null; }
@@ -359,6 +374,8 @@ namespace StockPasteUsd
                 m = MaterialBuilder.BuildForStock(cm, sd.dir, outDir, tile, character);
                 if (m != null)
                 {
+                    // 新しく作ったものだけ記録する（作ってあったものを使うときは、利用者が変えた値を「貼った直後」にしない）
+                    if (sd.origins.TryGetValue(key, out var org)) MaterialBuilder.RememberOriginTile(m, org, outDir, tile);
                     AssetDatabase.SetLabels(m, new[] { label, kindLabel });
                     created.Add(m);
                 }

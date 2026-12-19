@@ -340,6 +340,8 @@ class Stock(object):
         ]
         if self.meta.get("material_warning"):
             lines.append("要確認: %s" % self.meta["material_warning"])
+        for w in self.meta.get("warnings") or []:
+            lines.append("要確認: %s" % w)
         objs = self.meta.get("objects") or []
         objs = [str(o) for o in objs] if isinstance(objs, list) else []
         if self.meta.get("kind") == "material":
@@ -628,6 +630,11 @@ def stock_copy(name=None, **over):
         warning = _material_warning(o, si, info)
         if warning:
             meta["material_warning"] = warning
+        # アダプタが書き出しの間に見つけた問題（失われたかもしれない情報）。黙って成功扱いにしない
+        host_warnings = [str(w) for w in (o.get("warnings") or []) if w]
+        if host_warnings:
+            meta["warnings"] = host_warnings
+            warning = " ".join([warning] + host_warnings).strip()
         if o.get("rig_controls") and not anim_only:
             # 焼き込んだリグのコントローラー（形と動かすボーン）。貼る側がボーンに形を付ける
             _write_json(os.path.join(tmp_dir, CONTROLS_FILE), o["rig_controls"])
@@ -643,7 +650,11 @@ def stock_copy(name=None, **over):
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         log("ストックに失敗しました\n" + traceback.format_exc())
-        notify("ストックに失敗しました（詳細はスクリプトエディタ / リスナー / コンソール）", error=True)
+        # アダプタが書き出しの間に足した問題（例: Max でインスタンスに戻せず、シーンが変わったまま）は、失敗しても必ず知らせる
+        # （2026-12-19 自動レビュー 2153 No.1: meta.json の保存などで後から失敗すると、失敗の知らせだけになっていた）
+        extra = [str(w) for w in (o.get("warnings") or []) if w]
+        notify("ストックに失敗しました（詳細はスクリプトエディタ / リスナー / コンソール）%s"
+               % ("  " + " ".join(extra) if extra else ""), error=True)
         return None
     log("ストック: %s  書き出し %.2fs / マテリアル・テクスチャ %.2fs / サムネイル %.2fs  -> %s"
         % (name, t1 - t0, t2 - t1, t3 - t2, final))

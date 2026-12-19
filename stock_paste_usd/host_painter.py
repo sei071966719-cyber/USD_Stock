@@ -37,7 +37,7 @@ from . import core, usdkit, usdproxy
 NAME = "painter"
 MATERIAL_TARGETS = []
 USD_PROXY = True
-STOCK_LABEL = "ストック"
+STOCK_LABEL = "Stock"
 UI_HIDE = ("animation_only", "animation", "rig", "namespace", "paste_instances", "native_materials")
 NO_SELECTION_MSG = "プロジェクトを開いてください（Painter では今のプロジェクト全体をストックします）"
 
@@ -692,7 +692,7 @@ def settings_dialog(stock=None, mats=None, parent=None, settings_only=False, no_
         f3.addRow("　", row2)
     lay.addWidget(g3)
 
-    g4 = QtWidgets.QGroupBox("マテリアル")
+    g4 = QtWidgets.QGroupBox("Materials")
     l4 = QtWidgets.QVBoxLayout(g4)
     mt = QtWidgets.QCheckBox("ストックの色・テクスチャを塗りつぶしレイヤーで入れる（テクスチャセットごと）")
     mt.setChecked(bool(s["materials"]))
@@ -707,7 +707,7 @@ def settings_dialog(stock=None, mats=None, parent=None, settings_only=False, no_
     l4.addLayout(idr)
     lay.addWidget(g4)
 
-    ask = QtWidgets.QCheckBox("ペーストのたびにこの画面を出す（オフでも Stock USD メニューの「ペーストの設定...」で変えられます）")
+    ask = QtWidgets.QCheckBox("ペーストのたびにこの画面を出す（オフでも Stock USD メニューの「Paste Settings…」で変えられます）")
     ask.setChecked(bool(s["ask"]))
     lay.addWidget(ask)
 
@@ -1066,8 +1066,8 @@ def _flat(path, mode):
 
 
 # 書き出し先（貼る先でどのマテリアルで組むか）。ストックの各マテリアルに render_target として入れる
-RENDER_TARGETS = [("auto", "書き出し先: 自動"), ("arnold", "Arnold（aiStandardSurface）"),
-                  ("vray", "V-Ray（VRayMtl）"), ("standard", "Blender・標準（Principled / Standard Surface）")]
+RENDER_TARGETS = [("auto", "Auto"), ("arnold", "Arnold (aiStandardSurface)"),
+                  ("vray", "V-Ray（VRayMtl）"), ("standard", "Blender / Standard (Principled / Standard Surface)")]
 
 
 def _mats_from_textures(tex):
@@ -1174,8 +1174,8 @@ def when_idle(fn):
     return fn()
 
 
-UI_EXTRA_BUTTONS = [("マテリアルをストック", lambda: when_idle(core.stock_materials)),
-                    ("読み込み設定...", lambda: show_settings())]
+UI_EXTRA_BUTTONS = [("Stock Materials", lambda: when_idle(core.stock_materials)),
+                    ("Paste Settings…", lambda: show_settings())]
 
 
 # --------------------------------------------------------------------------------------
@@ -1217,12 +1217,12 @@ def rebuild_menu():
     _remove_menus()
     m = QtWidgets.QMenu("Stock USD", main_window())
     m.setObjectName("StockPasteUSDMenu")
-    for text, fn in (("今のプロジェクトをストック", lambda: when_idle(core.stock_copy)),
-                     ("マテリアルをストック", lambda: when_idle(core.stock_materials)),
-                     ("最新のストックをペースト", lambda: core.paste_latest()),
+    for text, fn in (("Stock Project", lambda: when_idle(core.stock_copy)),
+                     ("Stock Materials", lambda: when_idle(core.stock_materials)),
+                     ("Paste Latest", lambda: core.paste_latest()),
                      (None, None),
-                     ("ペーストの設定...", show_settings),
-                     ("Stock Paste USD ウィンドウ...", show_window)):
+                     ("Paste Settings…", show_settings),
+                     ("Library…", show_window)):
         if text is None:
             m.addSeparator()
             continue

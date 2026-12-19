@@ -2,16 +2,16 @@
 -- 下の本体のフォルダのパスは、インストーラーが書き換えます
 python.Execute "import sys\n_d = r'@INSTALL_DIR@'\nif _d not in sys.path: sys.path.insert(0, _d)\nimport stock_paste_usd.host_max as _h\n_h.startup()"
 
-macroScript StockUSD_Copy category:"Stock Paste USD" buttonText:"選択をストック" tooltip:"Stock Paste USD: 選択をストック"
+macroScript StockUSD_Copy category:"Stock Paste USD" buttonText:"Stock Selection" tooltip:"Stock Paste USD: 選択をストック"
 ( python.Execute "import stock_paste_usd.core as c; c.stock_copy()" )
 
-macroScript StockUSD_Paste category:"Stock Paste USD" buttonText:"最新のストックをペースト" tooltip:"Stock Paste USD: 最新のストックをペースト"
+macroScript StockUSD_Paste category:"Stock Paste USD" buttonText:"Paste Latest" tooltip:"Stock Paste USD: 最新のストックをペースト"
 ( python.Execute "import stock_paste_usd.core as c; c.paste_latest()" )
 
-macroScript StockUSD_UI category:"Stock Paste USD" buttonText:"Stock Paste USD ウィンドウ..." tooltip:"Stock Paste USD ウィンドウ"
+macroScript StockUSD_UI category:"Stock Paste USD" buttonText:"Library…" tooltip:"Stock Paste USD ウィンドウ"
 ( python.Execute "import stock_paste_usd.host_max as h; h.show_window()" )
 
-macroScript StockUSD_UndoPaste category:"Stock Paste USD" buttonText:"最後のペーストを取り消す" tooltip:"Stock Paste USD: 最後のペーストを取り消す"
+macroScript StockUSD_UndoPaste category:"Stock Paste USD" buttonText:"Undo" tooltip:"Stock Paste USD: 最後のペーストを取り消す"
 ( python.Execute "import stock_paste_usd.host_max as h; h.undo_last_paste()" )
 
 fn stockPasteUSD_registerMenu =
